@@ -26,7 +26,13 @@
                     <li class="breadcrumb-item active">รับชำระเงิน</li>
                 </ol></nav>
             </div>
-            <div>
+            <div class="d-flex align-items-center gap-2 flex-wrap">
+                <span id="realtimeStatusBadge" class="badge rounded-pill bg-secondary-subtle text-secondary border px-3 py-2 fw-normal" style="font-size:0.78rem;" title="สถานะการเชื่อมต่อฐานข้อมูลแบบ Realtime">
+                    <i class="fa-solid fa-circle-notch fa-spin me-1"></i>กำลังโหลดข้อมูล...
+                </span>
+                <button type="button" class="btn btn-outline-secondary btn-sm rounded-pill px-3 py-2 fw-semibold" onclick="syncAllLiveData(true)" title="อัปเดตข้อมูลล่าสุดทันที">
+                    <i class="fa-solid fa-arrows-rotate me-1"></i>ซิงค์ล่าสุด
+                </button>
                 <a href="waste-reports.html" class="btn btn-primary shadow-sm fw-semibold rounded-pill px-4 py-2">
                     <i class="fa-solid fa-chart-pie me-2"></i>ดูรายงานรายรับ
                 </a>
@@ -175,12 +181,151 @@
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
     <script src="assets/js/supabase-client.js"></script>
     <script src="assets/js/app.js?v=1002"></script>
-    <script src="assets/js/waste.js?v=1002"></script>
-    <script src="assets/js/waste-payment.js?v=1002"></script>
+    <script src="assets/js/waste.js?v=1003"></script>
+    <script src="assets/js/waste-payment.js?v=1003"></script>
     <script src="assets/js/responsive.js"></script>
 <script>
 // URL สำหรับ Google Apps Script อัปโหลดใบเสร็จ
 const GAS_RECEIPT_URL = 'https://script.google.com/macros/s/AKfycby_bjxYrtQnhoEzPvIFqG11CjOhkwEFC_AC5OsxJKE-A08FZ6mBxY_0AHGy_R-ii1sOqQ/exec';
+
+let wastePaymentsRealtimeChannel = null;
+let realtimeRefreshTimer = null;
+let lastVisibilitySyncAt = 0;
+
+function setRealtimeBadge(state, label = null) {
+    const badge = document.getElementById('realtimeStatusBadge');
+    if (!badge) return;
+    if (state === 'connected') {
+        badge.className = 'badge rounded-pill bg-success-subtle text-success border border-success-subtle px-3 py-2 fw-semibold';
+        badge.innerHTML = `<i class="fa-solid fa-circle me-1" style="font-size:0.55rem;vertical-align:middle;"></i>${label || 'เชื่อมต่อ Realtime แล้ว'}`;
+    } else if (state === 'syncing') {
+        badge.className = 'badge rounded-pill bg-primary-subtle text-primary border border-primary-subtle px-3 py-2 fw-semibold';
+        badge.innerHTML = `<i class="fa-solid fa-rotate fa-spin me-1"></i>${label || 'กำลังโหลดข้อมูล...'}`;
+    } else {
+        badge.className = 'badge rounded-pill bg-warning-subtle text-dark border border-warning-subtle px-3 py-2 fw-normal';
+        badge.innerHTML = `<i class="fa-solid fa-plug-circle-exclamation me-1"></i>${label || 'กำลังโหลดข้อมูล...'}`;
+    }
+}
+
+async function syncAllLiveData(showFeedback = false) {
+    setRealtimeBadge('syncing', 'กำลังโหลดข้อมูล...');
+    try {
+        await Promise.allSettled([
+            fetchWasteSettings(),
+            fetchWasteFeeTypes(),
+            fetchWasteCustomers(),
+            fetchWastePayments(),
+            fetchMonthlyStatus(),
+            fetchWasteStaff(),
+            refreshOnlinePayments({ silent: !showFeedback })
+        ]);
+
+        // อัปเดตผลค้นหาและข้อมูลลูกค้าที่เลือกอยู่ให้เป็นปัจจุบันทันที
+        if (document.getElementById('walkInSearch')?.value || document.getElementById('walkInSearchMoo')?.value) {
+            await searchWalkIn(true);
+        }
+        if (selectedCustomer && selectedCustomer.id) {
+            await selectCustomer(selectedCustomer.id, selectedYear, { preserveFormInputs: true, skipFetch: false });
+        }
+
+        const timeStr = new Date().toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        setRealtimeBadge('connected', `Realtime สด (${timeStr})`);
+        if (showFeedback && typeof showToast === 'function') {
+            showToast('อัปเดตข้อมูลล่าสุดเรียบร้อยแล้ว', 'success');
+        }
+    } catch (e) {
+        console.error('syncAllLiveData error:', e);
+        setRealtimeBadge('reconnecting', 'ซิงค์ไม่สำเร็จ กำลังลองใหม่');
+    }
+}
+
+function scheduleRealtimeRefresh(table, payload) {
+    const newRow = payload?.new || {};
+    const oldRow = payload?.old || {};
+    const affectedCustomerId = table === 'waste_customers'
+        ? (newRow.id || oldRow.id)
+        : (newRow.customer_id || oldRow.customer_id || newRow.citizen_id || oldRow.citizen_id);
+
+    clearTimeout(realtimeRefreshTimer);
+    realtimeRefreshTimer = setTimeout(async () => {
+        setRealtimeBadge('syncing', 'กำลังโหลดข้อมูล...');
+        try {
+            if (table === 'garbage_payment_transactions') {
+                await refreshOnlinePayments({ silent: true });
+            } else if (table === 'waste_staff') {
+                const prevStaff = document.getElementById('payStaff')?.value || '';
+                await fetchWasteStaff();
+                const staffEl = document.getElementById('payStaff');
+                if (staffEl) {
+                    staffEl.innerHTML = getStaffOptions();
+                    if (prevStaff) staffEl.value = prevStaff;
+                }
+            } else if (table === 'waste_fee_types') {
+                await fetchWasteFeeTypes();
+            } else {
+                // อัปเดตข้อมูลลูกค้าที่เลือกอยู่แบบสดจาก Supabase ทันที
+                if (selectedCustomer && (!affectedCustomerId || affectedCustomerId === selectedCustomer.id)) {
+                    await selectCustomer(selectedCustomer.id, selectedYear, { preserveFormInputs: true });
+                }
+                // หากกำลังเปิดค้นหาอยู่และมีการแก้ไขลูกค้า ให้รีเฟรชรายการค้นหาสด
+                if (table === 'waste_customers' && (document.getElementById('walkInSearch')?.value || document.getElementById('walkInSearchMoo')?.value)) {
+                    await searchWalkIn(true);
+                }
+                // อัปเดตตารางออนไลน์ด้วยกรณี payment เปลี่ยนแปลง
+                if (table === 'waste_payments') {
+                    await fetchWastePayments();
+                }
+            }
+            const timeStr = new Date().toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            setRealtimeBadge('connected', `Realtime สด (${timeStr})`);
+        } catch (err) {
+            console.error('Realtime refresh error:', err);
+            setRealtimeBadge('connected');
+        }
+    }, 250);
+}
+
+function initWastePaymentsRealtime() {
+    if (typeof supabaseClient === 'undefined' || !supabaseClient) {
+        setRealtimeBadge('reconnecting', 'โหมดออฟไลน์');
+        return;
+    }
+
+    if (wastePaymentsRealtimeChannel) {
+        try { supabaseClient.removeChannel(wastePaymentsRealtimeChannel); } catch (e) {}
+    }
+
+    const tablesToWatch = [
+        'garbage_payment_transactions',
+        'waste_payments',
+        'waste_monthly_status',
+        'waste_customers',
+        'waste_fee_history',
+        'waste_fee_types',
+        'waste_exemptions',
+        'waste_staff'
+    ];
+
+    let channel = supabaseClient.channel('waste_payments_live_sync');
+    tablesToWatch.forEach(tbl => {
+        channel = channel.on('postgres_changes', {
+            event: '*',
+            schema: 'public',
+            table: tbl
+        }, payload => {
+            scheduleRealtimeRefresh(tbl, payload);
+        });
+    });
+
+    wastePaymentsRealtimeChannel = channel.subscribe(status => {
+        if (status === 'SUBSCRIBED') {
+            const timeStr = new Date().toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            setRealtimeBadge('connected', `Realtime สด (${timeStr})`);
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            setRealtimeBadge('reconnecting', 'กำลังเชื่อมต่อใหม่...');
+        }
+    });
+}
 
 document.addEventListener('DOMContentLoaded', async function() {
     Swal.fire({
@@ -191,9 +336,10 @@ document.addEventListener('DOMContentLoaded', async function() {
 
     initWasteData();
     
-    // 1. Fetch fresh data from Supabase directly
+    // 1. Fetch fresh data from Supabase directly (ไม่ใช้ localStorage)
     try {
         const fetchTasks = [
+            fetchWasteSettings(),
             fetchWasteFeeTypes(),
             fetchWasteCustomers(),
             fetchWastePayments(),
@@ -205,14 +351,57 @@ document.addEventListener('DOMContentLoaded', async function() {
         await Promise.allSettled(fetchTasks);
         
         // Update walk-in search results if already searching
-        if (document.getElementById('walkInSearch').value) {
-            searchWalkIn();
+        if (document.getElementById('walkInSearch').value || document.getElementById('walkInSearchMoo').value) {
+            await searchWalkIn(true);
         }
         Swal.close();
+
+        // 2. เริ่มเชื่อมต่อ Supabase Realtime
+        initWastePaymentsRealtime();
     } catch(e) {
         console.error(e);
         Swal.close();
     }
+
+    // 3. ซิงค์ข้อมูลสดเมื่อสลับกลับมาที่แท็บนี้ (เช่น หลังแก้ค่าธรรมเนียมจากหน้าทะเบียนลูกค้า)
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+            const now = Date.now();
+            if (now - lastVisibilitySyncAt > 3000) {
+                lastVisibilitySyncAt = now;
+                if (selectedCustomer && selectedCustomer.id) {
+                    selectCustomer(selectedCustomer.id, selectedYear, { preserveFormInputs: true });
+                }
+                if (document.getElementById('walkInSearch')?.value || document.getElementById('walkInSearchMoo')?.value) {
+                    searchWalkIn(true);
+                }
+                refreshOnlinePayments({ silent: true });
+            }
+        }
+    });
+
+    // 4. ซิงค์ข้อมูลเมื่อสลับแท็บในหน้า (Online <-> Walk-in)
+    document.querySelectorAll('a[data-bs-toggle="tab"]').forEach(tabLink => {
+        tabLink.addEventListener('shown.bs.tab', (e) => {
+            const target = e.target.getAttribute('href');
+            if (target === '#tabOnline') {
+                refreshOnlinePayments({ silent: true });
+            } else if (target === '#tabWalkin') {
+                if (selectedCustomer && selectedCustomer.id) {
+                    selectCustomer(selectedCustomer.id, selectedYear, { preserveFormInputs: true });
+                }
+                if (document.getElementById('walkInSearch')?.value || document.getElementById('walkInSearchMoo')?.value) {
+                    searchWalkIn(true);
+                }
+            }
+        });
+    });
+
+    window.addEventListener('beforeunload', () => {
+        if (wastePaymentsRealtimeChannel && typeof supabaseClient !== 'undefined' && supabaseClient) {
+            try { supabaseClient.removeChannel(wastePaymentsRealtimeChannel); } catch (e) {}
+        }
+    });
 });
 
 function getStaffOptions() {
@@ -223,9 +412,9 @@ function getStaffOptions() {
 
 let onlineTransactions = [];
 
-async function refreshOnlinePayments() {
+async function refreshOnlinePayments(options = {}) {
     const tbody = document.getElementById('onlinePaymentsBody');
-    if (tbody) {
+    if (tbody && !options.silent) {
         tbody.innerHTML = '<tr><td colspan="9" class="text-center py-4 text-muted"><div class="spinner-border spinner-border-sm text-primary me-2"></div> กำลังโหลด...</td></tr>';
     }
 
@@ -315,24 +504,44 @@ function viewSlip(id) {
     });
 }
 
-function viewOnlineReceipt(id) {
+async function viewOnlineReceipt(id) {
     const t = onlineTransactions.find(x => x.id === id);
     if (!t) return;
     
-    // Find the actual payment record from waste_payments
-    // We try to match by customer_id and amount, sorting by newest first
-    const allPayments = getWastePayments().sort((a,b) => new Date(b.date) - new Date(a.date));
-    let payment = allPayments.find(p => p.customer_id === t.citizen_id && p.amount === t.amount);
+    // ดึงข้อมูลใบเสร็จจริงจาก Supabase โดยตรงก่อนเสมอ
+    let payment = null;
+    if (typeof supabaseClient !== 'undefined' && supabaseClient && t.citizen_id) {
+        const { data } = await supabaseClient
+            .from('waste_payments')
+            .select('*')
+            .eq('customer_id', t.citizen_id)
+            .neq('status', 'cancelled')
+            .order('created_at', { ascending: false })
+            .limit(20);
+        if (Array.isArray(data) && data.length > 0) {
+            payment = data.find(p => Number(p.amount) === Number(t.amount)) || data[0];
+        }
+    }
+
+    if (!payment) {
+        const allPayments = getWastePayments().sort((a,b) => new Date(b.date) - new Date(a.date));
+        payment = allPayments.find(p => p.customer_id === t.citizen_id && Number(p.amount) === Number(t.amount));
+    }
     
     // If not found (maybe not synced yet), mock the payment object from transaction
     if (!payment) {
+        let pm = t.paid_months;
+        if (typeof pm === 'string') {
+            try { pm = JSON.parse(pm); } catch (e) { pm = pm.split(','); }
+        }
+        if (!Array.isArray(pm)) pm = [];
         payment = {
             receipt_no: 'RE' + String(Date.now()).substring(7),
-            date: new Date(t.payment_datetime).toLocaleDateString('en-CA'), // YYYY-MM-DD
+            date: new Date(t.payment_datetime || t.created_at || Date.now()).toLocaleDateString('en-CA'),
             customer_name: t.payer_name,
             house_no: t.house_no,
-            months_paid: t.paid_months.map(m => {
-                const idx = WASTE_MONTH_KEYS.indexOf(m);
+            months_paid: pm.map(m => {
+                const idx = WASTE_MONTH_KEYS.indexOf(String(m).trim());
                 return idx >= 0 ? WASTE_MONTHS[idx] : m;
             }),
             method: t.payment_method,
@@ -347,7 +556,7 @@ function viewOnlineReceipt(id) {
 
 let pendingOnlineTransactionId = null;
 
-function loadOnlineToForm(id) {
+async function loadOnlineToForm(id) {
     const t = onlineTransactions.find(x => x.id === id);
     if (!t) return;
     
@@ -367,40 +576,38 @@ function loadOnlineToForm(id) {
         paymentMode = 'regular';
     }
 
-    // Select customer and year
-    selectCustomer(t.citizen_id, String(t.fiscal_year));
+    // Select customer and year — await live fetch from Supabase first
+    await selectCustomer(t.citizen_id, String(t.fiscal_year));
+
+    let pm = t.paid_months;
+    if (typeof pm === 'string') {
+        try { pm = JSON.parse(pm); } catch (e) { pm = pm.split(','); }
+    }
+    if (!Array.isArray(pm)) pm = [];
+    const paidKeys = pm.map(k => String(k).trim());
+
+    const checkboxes = document.querySelectorAll('#monthCheckboxes input[type="checkbox"]:not(:disabled)');
+    checkboxes.forEach(cb => {
+        cb.checked = paidKeys.includes(cb.getAttribute('data-key'));
+        toggleWalkInMonth(cb);
+    });
     
-    // Set a slight delay to allow the form to render before pre-filling
-    setTimeout(() => {
-        const checkboxes = document.querySelectorAll('#monthCheckboxes input[type="checkbox"]');
-        checkboxes.forEach(cb => {
-            if (t.paid_months.includes(cb.getAttribute('data-key'))) {
-                cb.checked = true;
-            } else {
-                cb.checked = false;
+    const methodSelect = document.getElementById('payMethod');
+    if (methodSelect && t.payment_method) {
+        Array.from(methodSelect.options).forEach(opt => {
+            if (opt.value === t.payment_method || t.payment_method.includes(opt.value) || opt.value.includes(t.payment_method)) {
+                methodSelect.value = opt.value;
             }
-            toggleWalkInMonth(cb);
         });
-        // calcTotal() is already called inside toggleWalkInMonth
-        
-        const methodSelect = document.getElementById('payMethod');
-        if (t.payment_method) {
-            Array.from(methodSelect.options).forEach(opt => {
-                // simple match
-                if (opt.value === t.payment_method || t.payment_method.includes(opt.value) || opt.value.includes(t.payment_method)) {
-                    methodSelect.value = opt.value;
-                }
-            });
-        }
-        
-        pendingOnlineTransactionId = id;
-        
-        // Show an indicator
-        const formHeader = document.querySelector('#paymentFormArea .alert-custom');
-        if (formHeader) {
-            formHeader.insertAdjacentHTML('beforeend', `<div class="mt-2 text-success" style="font-size:0.8rem;"><i class="fa-solid fa-circle-check me-1"></i> ดึงข้อมูลจากรายการออนไลน์พร้อมตรวจสอบ (สลิป: ${t.amount} บาท)</div>`);
-        }
-    }, 150);
+    }
+    
+    pendingOnlineTransactionId = id;
+    
+    // Show an indicator
+    const formHeader = document.querySelector('#paymentFormArea .alert-custom');
+    if (formHeader) {
+        formHeader.insertAdjacentHTML('beforeend', `<div class="mt-2 text-success" style="font-size:0.8rem;"><i class="fa-solid fa-circle-check me-1"></i> ดึงข้อมูลจากรายการออนไลน์พร้อมตรวจสอบ (สลิป: ${t.amount} บาท)</div>`);
+    }
 }
 
 async function approveOnlineTransaction(id) {
@@ -517,47 +724,92 @@ function addNewFiscalYear() {
     });
 }
 
-function searchWalkIn() {
-    const q = document.getElementById('walkInSearch').value.toLowerCase();
-    const moo = document.getElementById('walkInSearchMoo').value;
-    
-    if (!q && !moo) { document.getElementById('searchResults').innerHTML = ''; return; }
-    
-    const customers = getWasteCustomers().filter(c => {
-        if (c.status !== 'active') return false;
-        
-        let matchSearch = true;
-        if (q) matchSearch = c.name.toLowerCase().includes(q) || c.house_no.includes(q);
-        
-        let matchMoo = true;
-        if (moo) matchMoo = String(c.moo) === String(moo);
-        
-        return matchSearch && matchMoo;
-    });
-    
-    document.getElementById('searchResults').innerHTML = customers.slice(0,10).map(c => `
-        <div class="d-flex justify-content-between align-items-center p-3 border rounded-3 mb-2 hover-lift" style="cursor:pointer" onclick="selectCustomer('${c.id}')">
-            <div><div class="fw-semibold">${c.name}</div><div class="text-xs text-muted">${c.house_no} ม.${c.moo} • ${c.type}</div></div>
-            <div class="text-end"><div class="fw-bold text-primary">฿${formatMoney(c.fee)}/เดือน</div></div>
-        </div>
-    `).join('') || '<div class="text-center text-muted py-3">ไม่พบลูกค้า</div>';
+let walkInSearchTimer = null;
+let walkInSearchSeq = 0;
+
+function searchWalkIn(immediate = false) {
+    const q = (document.getElementById('walkInSearch')?.value || '').trim();
+    const moo = document.getElementById('walkInSearchMoo')?.value || '';
+    const resultsEl = document.getElementById('searchResults');
+    if (!resultsEl) return;
+
+    if (!q && !moo) {
+        clearTimeout(walkInSearchTimer);
+        resultsEl.innerHTML = '';
+        return;
+    }
+
+    const executeSearch = async () => {
+        const seq = ++walkInSearchSeq;
+        resultsEl.innerHTML = '<div class="text-center text-muted py-3"><div class="spinner-border spinner-border-sm text-primary me-2"></div>กำลังค้นหาจากฐานข้อมูล...</div>';
+
+        const customers = typeof searchWasteCustomersLive === 'function'
+            ? await searchWasteCustomersLive(q, moo, 20)
+            : getWasteCustomers().filter(c => {
+                if (c.status !== 'active') return false;
+                const matchSearch = !q || c.name.toLowerCase().includes(q.toLowerCase()) || String(c.house_no).includes(q);
+                const matchMoo = !moo || String(c.moo) === String(moo);
+                return matchSearch && matchMoo;
+            }).slice(0, 20);
+
+        // ป้องกันผลลัพธ์เก่าทับผลลัพธ์ใหม่หากพิมพ์เร็ว
+        if (seq !== walkInSearchSeq) return;
+
+        resultsEl.innerHTML = customers.map(c => `
+            <div class="d-flex justify-content-between align-items-center p-3 border rounded-3 mb-2 hover-lift" style="cursor:pointer" onclick="selectCustomer('${c.id}')">
+                <div><div class="fw-semibold">${c.name}</div><div class="text-xs text-muted">${c.house_no} ม.${c.moo} • ${c.type}</div></div>
+                <div class="text-end"><div class="fw-bold text-primary">฿${formatMoney(c.fee)}/เดือน</div></div>
+            </div>
+        `).join('') || '<div class="text-center text-muted py-3">ไม่พบลูกค้า</div>';
+    };
+
+    clearTimeout(walkInSearchTimer);
+    if (immediate) {
+        return executeSearch();
+    }
+    walkInSearchTimer = setTimeout(executeSearch, 200);
 }
 
-function selectCustomer(id, year = null) {
-    if (selectedCustomer && selectedCustomer.id !== id) {
+let selectCustomerSeq = 0;
+
+async function selectCustomer(id, year = null, options = {}) {
+    const seq = ++selectCustomerSeq;
+    const isSwitchingCustomer = !selectedCustomer || selectedCustomer.id !== id;
+    if (isSwitchingCustomer) {
         pendingOnlineTransactionId = null;
         selectedWalkInMonths = {};
     }
+
+    // เก็บค่าที่เจ้าหน้าที่กรอกค้างไว้กรณีรีเฟรชอัตโนมัติ (Realtime)
+    const prevPayDate = options.preserveFormInputs ? (document.getElementById('payDate')?.value || '') : '';
+    const prevPayMethod = options.preserveFormInputs ? (document.getElementById('payMethod')?.value || '') : '';
+    const prevPayStaff = options.preserveFormInputs ? (document.getElementById('payStaff')?.value || '') : '';
+
+    // แสดงสถานะกำลังดึงข้อมูลสดเมื่อเปลี่ยนลูกค้าใหม่
+    if (isSwitchingCustomer && !options.skipFetch) {
+        const formArea = document.getElementById('paymentFormArea');
+        if (formArea) {
+            formArea.innerHTML = '<div class="text-center text-muted py-5"><div class="spinner-border text-primary mb-3"></div><div>กำลังโหลดข้อมูล...</div></div>';
+        }
+    }
+
+    // ดึงข้อมูลลูกค้า, ประวัติปรับค่าธรรมเนียม, สถานะรายเดือน, ใบเสร็จ และรายการยกเว้น สดจาก Supabase โดยตรงทุกครั้ง
+    if (!options.skipFetch && typeof fetchCustomerLiveBundle === 'function') {
+        await fetchCustomerLiveBundle(id);
+    }
+    if (seq !== selectCustomerSeq) return;
+
     selectedCustomer = getWasteCustomers().find(c => c.id === id);
-    if (!selectedCustomer) return;
+    if (!selectedCustomer) {
+        document.getElementById('paymentFormArea').innerHTML = '<div class="text-center text-muted py-5">ไม่พบข้อมูลลูกค้าในฐานข้อมูล</div>';
+        return;
+    }
     
     const cyStr = getCurrentFiscalYear();
     const cy = parseInt(cyStr);
     
     const ms = getMonthlyStatus();
     const customerStatus = ms[id] || {};
-    
-
     
     const customYears = getWasteData('customYears');
     const yearSet = new Set([String(cy-1), cyStr, String(cy+1), ...customYears]);
@@ -574,6 +826,18 @@ function selectCustomer(id, year = null) {
     if (year && availableYears.includes(year)) selectedYear = year;
     else selectedYear = availableYears[0];
     
+    // ปรับ selectedWalkInMonths ให้ตรงกับข้อมูลล่าสุดจาก Supabase (ตัดเดือนที่เพิ่งถูกชำระ/ยกเว้นออก และอัปเดตเรทล่าสุด)
+    Object.keys(selectedWalkInMonths).forEach(uKey => {
+        const item = selectedWalkInMonths[uKey];
+        const st = ((customerStatus[item.year] || {})[item.key]) || 'unpaid';
+        if (st === 'paid' || st === 'exempted') {
+            delete selectedWalkInMonths[uKey];
+        } else if (typeof getMonthFeeDetails === 'function') {
+            const freshDetail = getMonthFeeDetails(selectedCustomer.id, item.key, item.year, st);
+            item.fee = freshDetail.scheduledFee;
+        }
+    });
+
     // --- Render History Table ---
     let historyRows = '';
     const s = customerStatus[selectedYear] || {};
@@ -597,7 +861,6 @@ function selectCustomer(id, year = null) {
         historyCard.style.display = 'block';
     }
     // ---------------------------
-    
     
     const yearOptions = availableYears.map(y => `<option value="${y}" ${y === selectedYear ? 'selected' : ''}>ปีงบประมาณ ${y}</option>`).join('');
 
@@ -643,9 +906,17 @@ function selectCustomer(id, year = null) {
         pastTabHtml = '<i class="fa-solid fa-circle-check text-success me-1"></i><span class="text-success fw-bold">ชำระย้อนหลัง</span>';
     }
 
+    const syncedTimeStr = new Date().toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
     document.getElementById('paymentFormArea').innerHTML = `
-        <div class="alert alert-custom mb-3" style="background:#f0f5ff;"><i class="fa-solid fa-user text-primary fa-lg"></i>
-            <div><strong>${selectedCustomer.name}</strong><br><span class="text-sm text-muted">${selectedCustomer.house_no} ม.${selectedCustomer.moo} • ${selectedCustomer.type} • ฿${formatMoney(selectedCustomer.fee)}/เดือน</span></div>
+        <div class="alert alert-custom mb-3 d-flex justify-content-between align-items-start flex-wrap gap-2" style="background:#f0f5ff;">
+            <div class="d-flex align-items-center gap-3">
+                <i class="fa-solid fa-user text-primary fa-lg"></i>
+                <div><strong>${selectedCustomer.name}</strong><br><span class="text-sm text-muted">${selectedCustomer.house_no} ม.${selectedCustomer.moo} • ${selectedCustomer.type} • ฿${formatMoney(selectedCustomer.fee)}/เดือน</span></div>
+            </div>
+            <span class="badge bg-white text-success border border-success-subtle fw-normal" style="font-size:0.72rem;" title="ข้อมูลล่าสุดจากฐานข้อมูล">
+                <i class="fa-solid fa-database me-1"></i>ข้อมูลล่าสุด (${syncedTimeStr})
+            </span>
         </div>
         
         <div class="btn-group w-100 mb-4" role="group">
@@ -698,7 +969,7 @@ function selectCustomer(id, year = null) {
                     cardStyle = 'border-secondary bg-light opacity-75';
                 } else {
                     cardStyle = 'border-danger bg-white shadow-sm';
-                    if (isChecked) cardStyle += ' bg-danger bg-opacity-10'; // optional subtle highlight if checked
+                    if (isChecked) cardStyle += ' bg-danger bg-opacity-10';
                 }
 
                 return `<div class="col-6 col-md-4 col-lg-3">
@@ -713,7 +984,7 @@ function selectCustomer(id, year = null) {
         </div>
         <div class="row g-3 mb-3 border-top pt-3">
             <div class="col-md-4"><label class="form-label fw-semibold text-sm">วันที่ชำระ</label>
-                <input type="date" class="form-control" id="payDate" value="${new Date().toISOString().split('T')[0]}"></div>
+                <input type="date" class="form-control" id="payDate" value="${prevPayDate || new Date().toISOString().split('T')[0]}"></div>
             <div class="col-md-4"><label class="form-label fw-semibold text-sm">วิธีชำระ</label>
                 <select class="form-select" id="payMethod"><option>เงินสด</option><option>โอน</option><option>QR PromptPay</option></select></div>
             <div class="col-md-4"><label class="form-label fw-semibold text-sm">เจ้าหน้าที่รับชำระ</label>
@@ -726,6 +997,13 @@ function selectCustomer(id, year = null) {
             <button class="btn btn-warning px-4 fw-semibold text-white" onclick="exemptPayment()"><i class="fa-solid fa-ban me-1"></i>ยกเว้นชำระ</button>
             <button class="btn btn-success px-4 fw-semibold" onclick="submitWalkIn()"><i class="fa-solid fa-check me-1"></i>รับชำระ</button>
         </div>`;
+
+    if (prevPayMethod && document.getElementById('payMethod')) {
+        document.getElementById('payMethod').value = prevPayMethod;
+    }
+    if (prevPayStaff && document.getElementById('payStaff')) {
+        document.getElementById('payStaff').value = prevPayStaff;
+    }
         
     calcTotal();
 }
@@ -761,17 +1039,46 @@ async function submitWalkIn() {
     });
     
     const checkedLabels = selectedVals.map(m => m.label);
-    
+    const payDate = document.getElementById('payDate')?.value || null;
     const method = document.getElementById('payMethod').value;
     const staffName = document.getElementById('payStaff').value;
     if (!staffName) { Swal.fire('กรุณาเลือกเจ้าหน้าที่','เลือกเจ้าหน้าที่รับชำระก่อนดำเนินการ','warning'); return; }
     
-    // โชว์ Loading ระหว่างดึงเลขล่าสุด
+    // โชว์ Loading ระหว่างตรวจสอบข้อมูลล่าสุดและดึงเลขใบเสร็จจาก Supabase
     Swal.fire({
-        title: 'กำลังดึงเลขใบเสร็จ...',
+        title: 'กำลังตรวจสอบข้อมูลล่าสุดและดึงเลขใบเสร็จ...',
         allowOutsideClick: false,
         didOpen: () => Swal.showLoading()
     });
+
+    // ตรวจสอบข้อมูลล่าสุดจาก Supabase ก่อนเปิดหน้าต่างยืนยัน (ป้องกันชำระซ้ำหรืออัตราค่าธรรมเนียมเปลี่ยน)
+    if (typeof fetchCustomerLiveBundle === 'function') {
+        await fetchCustomerLiveBundle(selectedCustomer.id);
+        const liveMs = (getMonthlyStatus()[selectedCustomer.id]) || {};
+        const alreadyPaidOrExempt = [];
+        let feeChanged = false;
+        selectedVals.forEach(m => {
+            const st = ((liveMs[m.year] || {})[m.key]) || 'unpaid';
+            if (st === 'paid' || st === 'exempted') {
+                alreadyPaidOrExempt.push(m.label);
+            } else if (typeof getMonthFeeDetails === 'function') {
+                const freshFee = getMonthFeeDetails(selectedCustomer.id, m.key, m.year, st).scheduledFee;
+                if (Number(freshFee) !== Number(m.fee)) {
+                    feeChanged = true;
+                }
+            }
+        });
+        if (alreadyPaidOrExempt.length > 0 || feeChanged) {
+            Swal.close();
+            await selectCustomer(selectedCustomer.id, selectedYear, { preserveFormInputs: true, skipFetch: true });
+            const msg = alreadyPaidOrExempt.length > 0
+                ? `เดือน ${alreadyPaidOrExempt.join(', ')} ถูกชำระหรือยกเว้นไปแล้วโดยรายการล่าสุด ระบบได้รีเฟรชข้อมูลให้แล้ว กรุณาตรวจสอบอีกครั้ง`
+                : 'อัตราค่าธรรมเนียมของลูกค้ารายนี้เพิ่งมีการเปลี่ยนแปลงในฐานข้อมูล ระบบได้อัปเดตยอดใหม่ให้แล้ว กรุณาตรวจสอบอีกครั้ง';
+            Swal.fire('ข้อมูลมีการอัปเดตล่าสุด', msg, 'warning');
+            return;
+        }
+    }
+
     const autoReceiptNo = typeof generateReceiptNumberAsync === 'function' ? await generateReceiptNumberAsync() : generateReceiptNumber();
     Swal.close();
 
@@ -815,8 +1122,22 @@ async function submitWalkIn() {
                 Swal.showValidationMessage('กรุณาระบุเลขที่ใบเสร็จ');
                 return false;
             }
+
+            // 1. ตรวจสอบซ้ำอีกครั้งกับ Supabase ก่อนบันทึก (ป้องกันกรณีมีเจ้าหน้าที่อีกคนเพิ่งรับชำระไปเมื่อครู่)
+            if (typeof fetchCustomerLiveBundle === 'function') {
+                await fetchCustomerLiveBundle(selectedCustomer.id);
+                const liveMs = (getMonthlyStatus()[selectedCustomer.id]) || {};
+                const conflicted = selectedVals.filter(m => {
+                    const st = ((liveMs[m.year] || {})[m.key]) || 'unpaid';
+                    return st === 'paid' || st === 'exempted';
+                });
+                if (conflicted.length > 0) {
+                    Swal.showValidationMessage(`เดือน ${conflicted.map(m => m.label).join(', ')} เพิ่งถูกบันทึกชำระไปแล้ว กรุณายกเลิกและตรวจสอบหน้าจอใหม่`);
+                    return false;
+                }
+            }
             
-            // ตรวจสอบใบเสร็จซ้ำจาก Server เป็นหลัก
+            // 2. ตรวจสอบใบเสร็จซ้ำจาก Server เป็นหลัก
             let isDuplicate = false;
             if (typeof supabaseClient !== 'undefined' && supabaseClient) {
                 const { data } = await supabaseClient
@@ -840,9 +1161,9 @@ async function submitWalkIn() {
                 }
                 return false;
             }
-            // 2. ลองบันทึกข้อมูลจริงที่นี่เลย เพื่อจับ Error เสี้ยววินาที (Race condition)
+            // 3. ลองบันทึกข้อมูลจริงที่นี่เลย เพื่อจับ Error เสี้ยววินาที (Race condition)
             Swal.showLoading();
-            const paymentResult = await processWalkInPayment(selectedCustomer.id, selectedVals, method, staffName, inputNo);
+            const paymentResult = await processWalkInPayment(selectedCustomer.id, selectedVals, method, staffName, inputNo, payDate);
             
             if (paymentResult && paymentResult.error === 'DUPLICATE_RECEIPT') {
                 Swal.hideLoading();
@@ -866,6 +1187,7 @@ async function submitWalkIn() {
 
     if (r.isConfirmed) {
         const payment = r.value;
+        selectedWalkInMonths = {};
         
         if (payment) {
             Swal.fire({title: 'กำลังสร้างและบันทึกใบเสร็จ...', allowOutsideClick: false, didOpen: () => Swal.showLoading()});
@@ -905,8 +1227,8 @@ async function submitWalkIn() {
                 else if (r2.dismiss === Swal.DismissReason.cancel) printReceiptSlip(payment);
                 else if (r2.isDenied) window.location.href = 'waste-reports.html';
             });
-            selectCustomer(selectedCustomer.id, selectedYear);
-            refreshOnlinePayments();
+            await selectCustomer(selectedCustomer.id, selectedYear);
+            refreshOnlinePayments({ silent: true });
         }
     }
 }

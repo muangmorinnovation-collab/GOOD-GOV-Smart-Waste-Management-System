@@ -101,8 +101,8 @@
                         <!-- Section 2 -->
                         <div class="col-12 mt-4"><h6 class="fw-bold text-success mb-0 border-bottom pb-2"><i class="fa-solid fa-file-invoice-dollar me-2"></i>ส่วนที่ 2: ค่าธรรมเนียมขยะ</h6></div>
                         <div class="col-md-4"><label class="form-label fw-semibold text-sm">ประเภทบ้าน <span class="text-danger">*</span></label><select class="form-select" id="fType" required onchange="autoFee()"></select></div>
-                        <div class="col-md-4"><label class="form-label fw-semibold text-sm">ค่าธรรมเนียม/เดือน</label><input type="number" class="form-control" id="fFee" value="40"></div>
-                        <div class="col-md-4"><label class="form-label fw-semibold text-sm">วันปรับค่าธรรมเนียม</label><input type="date" class="form-control" id="fFeeChangeDate" title="วันที่มีผลบังคับใช้"></div>
+                        <div class="col-md-4"><label class="form-label fw-semibold text-sm">ค่าธรรมเนียม/เดือน</label><input type="number" class="form-control" id="fFee" value="40" oninput="onCustomerFeeEdited()"></div>
+                        <div class="col-md-4"><label class="form-label fw-semibold text-sm">วันปรับค่าธรรมเนียม</label><input type="date" class="form-control" id="fFeeChangeDate" title="วันที่มีผลบังคับใช้ (ใช้เมื่อมีการปรับเปลี่ยนค่าธรรมเนียม)"></div>
 
                         <!-- Section 3 -->
                         <div class="col-12 mt-4"><h6 class="fw-bold text-info mb-0 border-bottom pb-2"><i class="fa-solid fa-map-location-dot me-2"></i>ส่วนที่ 3: วันที่เริ่มใช้งานและตำแหน่งบ้าน</h6></div>
@@ -171,7 +171,7 @@
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="assets/js/supabase-client.js"></script>
 <script src="assets/js/app.js?v=1002"></script>
-<script src="assets/js/waste.js?v=1002"></script>
+<script src="assets/js/waste.js?v=1003"></script>
 <script src="assets/js/responsive.js"></script>
 <script>
 let currentPage = 1;
@@ -413,6 +413,7 @@ function autoFee() {
     const fees = getWasteFeeTypes();
     const feeConfig = fees.find(f => f.type === type);
     document.getElementById('fFee').value = feeConfig ? feeConfig.fee : 40;
+    onCustomerFeeEdited();
 }
 
 function initModalMap(lat, lng) {
@@ -474,7 +475,27 @@ function getTodayLocalDateStr() {
     return `${y}-${m}-${d}`;
 }
 
+let originalEditFee = null;
+let originalEditFeeChangeDate = '';
+
+function onCustomerFeeEdited() {
+    const editId = document.getElementById('editId').value;
+    if (!editId) return;
+    const newFee = parseInt(document.getElementById('fFee').value, 10) || 0;
+    const dateInput = document.getElementById('fFeeChangeDate');
+    if (!dateInput) return;
+    if (originalEditFee !== null && newFee !== Number(originalEditFee)) {
+        if (!dateInput.value || dateInput.value === originalEditFeeChangeDate) {
+            dateInput.value = getTodayLocalDateStr();
+        }
+    } else if (originalEditFee !== null && newFee === Number(originalEditFee)) {
+        dateInput.value = originalEditFeeChangeDate;
+    }
+}
+
 function openAddModal() {
+    originalEditFee = null;
+    originalEditFeeChangeDate = '';
     document.getElementById('editId').value = '';
     document.getElementById('modalTitle').innerHTML = '<i class="fa-solid fa-user-plus text-primary me-2"></i>เพิ่มลูกค้าใหม่';
     document.getElementById('fId').value = generateCustomerId();
@@ -503,7 +524,16 @@ function editCustomer(id) {
     document.getElementById('fPhone').value = c.phone||'';
     document.getElementById('fType').value = c.type;
     document.getElementById('fFee').value = c.fee;
-    document.getElementById('fFeeChangeDate').value = getTodayLocalDateStr();
+
+    // แสดงวันปรับค่าธรรมเนียมจากประวัติที่ยังมีผลอยู่จริงเท่านั้น (ไม่บังคับใส่วันที่ปัจจุบันหากไม่ได้เปลี่ยนราคา)
+    const activeHist = typeof getSortedFeeHistory === 'function' ? getSortedFeeHistory(c.id) : [];
+    const latestActiveDate = activeHist.length > 0
+        ? String(activeHist[activeHist.length - 1].change_date || '').split('T')[0]
+        : '';
+    originalEditFee = Number(c.fee);
+    originalEditFeeChangeDate = latestActiveDate;
+    document.getElementById('fFeeChangeDate').value = latestActiveDate;
+
     document.getElementById('fStartDate').value = c.start_date||'';
     document.getElementById('fLat').value = c.lat||'';
     document.getElementById('fLng').value = c.lng||'';
@@ -515,6 +545,19 @@ function editCustomer(id) {
 async function saveCustomer(e) {
     e.preventDefault();
     const editId = document.getElementById('editId').value;
+    const newFee = parseInt(document.getElementById('fFee').value) || 0;
+    const rawFeeChangeDate = document.getElementById('fFeeChangeDate').value || '';
+
+    // ส่ง fee_change_date เฉพาะกรณีเพิ่มใหม่, เปลี่ยนราคาจริง, หรือผู้ใช้แก้ช่องวันที่ปรับค่าธรรมเนียมเองเท่านั้น
+    let feeChangeDateToSend = null;
+    if (!editId) {
+        feeChangeDateToSend = rawFeeChangeDate || null;
+    } else if (originalEditFee !== null && newFee !== Number(originalEditFee)) {
+        feeChangeDateToSend = rawFeeChangeDate || getTodayLocalDateStr();
+    } else if (rawFeeChangeDate && rawFeeChangeDate !== originalEditFeeChangeDate) {
+        feeChangeDateToSend = rawFeeChangeDate;
+    }
+
     const data = {
         id: document.getElementById('fId').value,
         house_no: document.getElementById('fHouseNo').value || '-',
@@ -524,8 +567,8 @@ async function saveCustomer(e) {
         id_card: document.getElementById('fIdCard').value || null,
         phone: document.getElementById('fPhone').value || null,
         type: document.getElementById('fType').value || '-',
-        fee: parseInt(document.getElementById('fFee').value)||0,
-        fee_change_date: document.getElementById('fFeeChangeDate').value || null,
+        fee: newFee,
+        fee_change_date: feeChangeDateToSend,
         start_date: document.getElementById('fStartDate').value || null,
         status: 'active',
         lat: parseFloat(document.getElementById('fLat').value)||null,
