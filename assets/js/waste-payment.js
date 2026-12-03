@@ -51,6 +51,17 @@ function formatMonthsGroupedByYear(months_paid, isSlip = false) {
     return html;
 }
 
+async function loadLiveReceiptSettings() {
+    if (typeof fetchWasteSettings === 'function') {
+        const s = await fetchWasteSettings();
+        if (s && Object.keys(s).length > 0) return s;
+    }
+    if (typeof getWasteSettings === 'function') {
+        return getWasteSettings() || {};
+    }
+    return {};
+}
+
 async function printReceiptA4(payment) {
     const w = window.open('', '_blank', 'width=800,height=900');
     if (!w) {
@@ -58,7 +69,7 @@ async function printReceiptA4(payment) {
         return;
     }
     
-    const settings = JSON.parse(localStorage.getItem('waste_settings') || '{}');
+    const settings = await loadLiveReceiptSettings();
     const logo = settings.org_logo || 'assets/img/garuda.png';
     const orgName = settings.org_name || 'เทศบาลตำบล GOOD GOV';
     const orgAddress = settings.org_address || '';
@@ -165,7 +176,7 @@ async function printReceiptA4(payment) {
 }
 
 async function printReceiptSlip(payment) {
-    const settings = JSON.parse(localStorage.getItem('waste_settings') || '{}');
+    const settings = await loadLiveReceiptSettings();
     const orgName = settings.org_name || 'เทศบาลตำบล GOOD GOV';
     const orgLogo = settings.org_logo ? `<img src="${settings.org_logo}" class="org-logo-img">` : '';
     
@@ -321,9 +332,8 @@ async function processExemptPayment(customerId, selectedMonths, reason, staffNam
 
     await saveWasteExemptionDB(exemption);
 
-    for (const key of selectedKeys) {
-        // Attempt to save to monthly status DB, though we now also rely on local merging.
-        await saveMonthlyStatusDB(customerId, selectedYear, key, 'exempted', exemption.id);
+    for (const m of selectedMonths) {
+        await saveMonthlyStatusDB(customerId, m.year || primaryYear, m.key, 'exempted', exemption.id);
     }
 
     return exemption;
@@ -380,6 +390,9 @@ async function exemptPayment() {
         
         Swal.close();
         if (payment) {
+            if (typeof selectedWalkInMonths !== 'undefined') {
+                Object.keys(selectedWalkInMonths).forEach(k => delete selectedWalkInMonths[k]);
+            }
             Swal.fire({title:'บันทึกสำเร็จ!',text:'ทำรายการยกเว้นชำระเรียบร้อยแล้ว',icon:'success'});
             selectCustomer(selectedCustomer.id, selectedYear);
             if (typeof refreshOnlinePayments === 'function') refreshOnlinePayments();
@@ -575,7 +588,16 @@ async function deleteWastePayment(paymentId) {
         }
     }
 
-    // 3. Revert monthly status in local cache
+    // 3. Delete from in-memory state first so reconcileMonthlyStatusFromPayments sees removal immediately
+    const updatedPayments = payments.filter(x => x.id !== paymentId);
+    saveWastePayments(updatedPayments);
+
+    // 4. Refresh live customer data from Supabase (or update offline local cache)
+    if (typeof supabaseClient !== 'undefined' && supabaseClient && typeof fetchCustomerLiveBundle === 'function' && p.customer_id) {
+        await fetchCustomerLiveBundle(p.customer_id);
+        return true;
+    }
+
     const months = Array.isArray(p.months_paid) ? p.months_paid : [p.months_paid];
     for (const ml of months) {
         if (!ml) continue;
@@ -592,17 +614,12 @@ async function deleteWastePayment(paymentId) {
             monthFiscalYear = (idx < 3) ? (calYear + 1).toString() : calYear.toString();
         }
 
-        // Just update local cache directly since Supabase is already updated
         const ms = getMonthlyStatus();
         if (!ms[p.customer_id]) ms[p.customer_id] = {};
         if (!ms[p.customer_id][monthFiscalYear]) ms[p.customer_id][monthFiscalYear] = {};
         ms[p.customer_id][monthFiscalYear][WASTE_MONTH_KEYS[idx]] = 'unpaid';
         saveMonthlyStatus(ms);
     }
-
-    // 4. Delete from local cache
-    const updatedPayments = payments.filter(x => x.id !== paymentId);
-    saveWastePayments(updatedPayments);
 
     return true;
 }

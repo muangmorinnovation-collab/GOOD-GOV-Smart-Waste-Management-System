@@ -50,8 +50,10 @@ const WASTE_DEFAULT_CUSTOMERS = [
 const WASTE_MONTHS = ['ต.ค.','พ.ย.','ธ.ค.','ม.ค.','ก.พ.','มี.ค.','เม.ย.','พ.ค.','มิ.ย.','ก.ค.','ส.ค.','ก.ย.'];
 const WASTE_MONTH_KEYS = ['oct','nov','dec','jan','feb','mar','apr','may','jun','jul','aug','sep'];
 
-function applyStartDateExemptions(ms) {
-    const customers = typeof getWasteCustomers === 'function' ? getWasteCustomers() : [];
+function applyStartDateExemptions(ms, customerList = null) {
+    const customers = Array.isArray(customerList)
+        ? customerList
+        : (typeof getWasteCustomers === 'function' ? getWasteCustomers() : []);
     const now = new Date();
     const currentFy = now.getMonth() >= 9 ? now.getFullYear() + 544 : now.getFullYear() + 543;
     
@@ -187,34 +189,55 @@ const STORAGE_KEYS = {
     feeHistory: 'waste_fee_history'
 };
 
+function isSupabaseConnected() {
+    return typeof supabaseClient !== 'undefined' && !!supabaseClient;
+}
+
 let stateSettings = null;
 async function fetchWasteSettings() {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { data, error } = await supabaseClient.from('waste_settings').select('*').limit(1);
         if (!error && data && data.length > 0) {
             stateSettings = data[0];
-            localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(data[0]));
-            return;
+            return stateSettings;
         }
+        if (error) console.warn('Supabase fetch waste_settings error:', error);
+        stateSettings = stateSettings || {};
+        return stateSettings;
     }
     stateSettings = JSON.parse(localStorage.getItem(STORAGE_KEYS.settings) || '{}');
+    return stateSettings;
+}
+
+function getWasteSettings() {
+    if (stateSettings !== null) return stateSettings;
+    if (isSupabaseConnected()) return {};
+    try { return JSON.parse(localStorage.getItem(STORAGE_KEYS.settings) || '{}'); }
+    catch (e) { return {}; }
 }
 
 function initWasteData() {
-    if (!localStorage.getItem(STORAGE_KEYS.feeTypes)) {
-        if (typeof supabaseClient === 'undefined' || !supabaseClient) {
-            localStorage.setItem(STORAGE_KEYS.feeTypes, JSON.stringify(WASTE_DEFAULT_FEE_TYPES));
-        } else {
-            localStorage.setItem(STORAGE_KEYS.feeTypes, JSON.stringify([]));
-        }
+    if (isSupabaseConnected()) {
+        // When connected to Supabase, never seed mock data into localStorage
+        // and remove stale heavy caches so payment/fee data always comes live from Supabase
+        const staleKeys = [
+            STORAGE_KEYS.customers,
+            STORAGE_KEYS.feeTypes,
+            STORAGE_KEYS.payments,
+            STORAGE_KEYS.monthlyStatus,
+            STORAGE_KEYS.staff,
+            STORAGE_KEYS.registerReqs,
+            STORAGE_KEYS.cancelReqs,
+            STORAGE_KEYS.exemptions,
+            STORAGE_KEYS.feeHistory
+        ];
+        staleKeys.forEach(k => {
+            try { localStorage.removeItem(k); } catch (e) {}
+        });
+        return;
     }
-    if (!localStorage.getItem(STORAGE_KEYS.customers)) {
-        if (typeof supabaseClient === 'undefined' || !supabaseClient) {
-            localStorage.setItem(STORAGE_KEYS.customers, JSON.stringify(WASTE_DEFAULT_CUSTOMERS));
-        } else {
-            localStorage.setItem(STORAGE_KEYS.customers, JSON.stringify([]));
-        }
-    }
+    if (!localStorage.getItem(STORAGE_KEYS.feeTypes)) localStorage.setItem(STORAGE_KEYS.feeTypes, JSON.stringify(WASTE_DEFAULT_FEE_TYPES));
+    if (!localStorage.getItem(STORAGE_KEYS.customers)) localStorage.setItem(STORAGE_KEYS.customers, JSON.stringify(WASTE_DEFAULT_CUSTOMERS));
     if (!localStorage.getItem(STORAGE_KEYS.payments)) localStorage.setItem(STORAGE_KEYS.payments, JSON.stringify(generateDefaultPayments()));
     if (!localStorage.getItem(STORAGE_KEYS.monthlyStatus)) localStorage.setItem(STORAGE_KEYS.monthlyStatus, JSON.stringify(generateDefaultMonthlyStatus()));
     if (!localStorage.getItem(STORAGE_KEYS.staff)) localStorage.setItem(STORAGE_KEYS.staff, JSON.stringify(WASTE_DEFAULT_STAFF));
@@ -231,6 +254,8 @@ function getWasteData(key) {
 }
 
 function saveWasteData(key, data) {
+    // Skip writing heavy database tables to localStorage when Supabase is active
+    if (isSupabaseConnected() && key !== 'customYears') return;
     try {
         localStorage.setItem(STORAGE_KEYS[key], JSON.stringify(data));
     } catch (e) {
@@ -238,18 +263,19 @@ function saveWasteData(key, data) {
     }
 }
 
-// Global state for caching when using Supabase
+// Global state for in-memory live Supabase data
 let stateFeeTypes = null;
 let stateCustomers = null;
 let statePayments = null;
 let stateMonthlyStatus = null;
+let stateMonthlyStatusRaw = null;
 let stateStaff = null;
 let stateRegisterReqs = null;
 let stateCancelReqs = null;
 
 // Helper for fetching more than 1000 rows
 async function fetchAllFromSupabase(table, orderCol = 'id', ascending = true) {
-    if (typeof supabaseClient === 'undefined' || !supabaseClient) return { data: null, error: 'No client' };
+    if (!isSupabaseConnected()) return { data: null, error: 'No client' };
     
     // First, get the total count for parallel fetching
     const { count, error: countError } = await supabaseClient.from(table).select('*', { count: 'exact', head: true });
@@ -279,32 +305,35 @@ async function fetchAllFromSupabase(table, orderCol = 'id', ascending = true) {
     return { data: allData, error: null };
 }
 
-// Fallback logic for Fee Types
+// Fee Types — Supabase direct
 async function fetchWasteFeeTypes() {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { data, error } = await supabaseClient.from('waste_fee_types').select('*').order('fee', {ascending: true});
         if (!error && data) {
             stateFeeTypes = data;
             return data;
-        } else {
-            console.warn('Supabase fetch fee types error, falling back to local storage', error);
         }
+        console.error('Supabase fetch fee types error:', error);
+        return stateFeeTypes || [];
     }
     stateFeeTypes = getWasteData('feeTypes');
     return stateFeeTypes;
 }
 
 function getWasteFeeTypes() {
-    return stateFeeTypes !== null ? stateFeeTypes : getWasteData('feeTypes');
+    if (stateFeeTypes !== null) return stateFeeTypes;
+    if (isSupabaseConnected()) return [];
+    return getWasteData('feeTypes');
 }
 
 async function saveWasteFeeTypesDB(dataList) {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-        // Upsert logic for fee types
+    if (isSupabaseConnected()) {
         for (let data of dataList) {
             const { error } = await supabaseClient.from('waste_fee_types').upsert({ id: data.id, type: data.type, fee: data.fee });
             if (error) console.error('Error saving fee type to Supabase:', error);
         }
+        await fetchWasteFeeTypes();
+        return;
     }
     saveWasteData('feeTypes', dataList);
     stateFeeTypes = dataList;
@@ -313,9 +342,9 @@ async function saveWasteFeeTypesDB(dataList) {
 // Keeping sync save for places that don't await yet (fallback)
 function saveWasteFeeTypes(d) { saveWasteFeeTypesDB(d); }
 
-// Fallback logic for Customers
+// Customers — Supabase direct
 async function fetchWasteCustomers() {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const promises = [
             fetchAllFromSupabase('waste_customers', 'id', true)
         ];
@@ -328,9 +357,9 @@ async function fetchWasteCustomers() {
         if (!error && data) {
             stateCustomers = data;
             return data;
-        } else {
-            console.warn('Supabase fetch customers error, falling back to local storage', error);
         }
+        console.error('Supabase fetch customers error:', error);
+        return stateCustomers || [];
     }
     stateCustomers = getWasteData('customers');
     return stateCustomers;
@@ -338,8 +367,163 @@ async function fetchWasteCustomers() {
 
 function getWasteCustomers() { 
     if (stateCustomers !== null) return stateCustomers;
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) return [];
+    if (isSupabaseConnected()) return [];
     return getWasteData('customers'); 
+}
+
+/**
+ * ค้นหาลูกค้าสดจาก Supabase โดยตรง (สำหรับหน้ารับชำระ Walk-in)
+ */
+async function searchWasteCustomersLive(queryText = '', moo = '', limit = 20) {
+    const q = String(queryText || '').trim();
+    const mooStr = String(moo || '').trim();
+    if (!q && !mooStr) return [];
+
+    if (isSupabaseConnected()) {
+        try {
+            let req = supabaseClient
+                .from('waste_customers')
+                .select('*')
+                .eq('status', 'active')
+                .order('id', { ascending: true })
+                .limit(limit);
+
+            if (mooStr) {
+                req = req.eq('moo', mooStr);
+            }
+            if (q) {
+                // Sanitize commas/parens for PostgREST .or() filter
+                const safeQ = q.replace(/[,()]/g, ' ').trim();
+                if (safeQ) {
+                    req = req.or(`name.ilike.%${safeQ}%,house_no.ilike.%${safeQ}%`);
+                }
+            }
+
+            const { data, error } = await req;
+            if (!error && Array.isArray(data)) {
+                // Merge fresh rows into in-memory stateCustomers
+                if (!Array.isArray(stateCustomers)) stateCustomers = [];
+                data.forEach(fresh => {
+                    const idx = stateCustomers.findIndex(c => c.id === fresh.id);
+                    if (idx >= 0) stateCustomers[idx] = fresh;
+                    else stateCustomers.push(fresh);
+                });
+                return data;
+            }
+            if (error) console.error('Live customer search error:', error);
+        } catch (err) {
+            console.error('Live customer search exception:', err);
+        }
+    }
+
+    const qLower = q.toLowerCase();
+    return getWasteCustomers().filter(c => {
+        if (c.status !== 'active') return false;
+        const matchQ = !qLower || (c.name || '').toLowerCase().includes(qLower) || (c.house_no || '').toLowerCase().includes(qLower);
+        const matchMoo = !mooStr || String(c.moo) === mooStr;
+        return matchQ && matchMoo;
+    }).slice(0, limit);
+}
+
+/**
+ * ดึงข้อมูลล่าสุดของลูกค้ารายเดียวจาก Supabase โดยตรง (Realtime-fresh)
+ * รวม waste_customers, waste_fee_history, waste_monthly_status, waste_payments, waste_exemptions
+ */
+async function fetchCustomerLiveBundle(customerId) {
+    if (!customerId) return null;
+    if (!isSupabaseConnected()) {
+        return {
+            customer: getWasteCustomers().find(c => c.id === customerId) || null
+        };
+    }
+
+    const [custRes, histRes, statusRes, payRes, exRes] = await Promise.all([
+        supabaseClient.from('waste_customers').select('*').eq('id', customerId).maybeSingle(),
+        supabaseClient.from('waste_fee_history').select('*').eq('customer_id', customerId).order('id', { ascending: true }),
+        supabaseClient.from('waste_monthly_status').select('*').eq('customer_id', customerId),
+        supabaseClient.from('waste_payments').select('*').eq('customer_id', customerId).order('created_at', { ascending: false }),
+        supabaseClient.from('waste_exemptions').select('*').eq('customer_id', customerId).order('date', { ascending: false })
+    ]);
+
+    const customer = (!custRes.error && custRes.data) ? custRes.data : null;
+
+    // 1. Update stateCustomers
+    if (!Array.isArray(stateCustomers)) stateCustomers = [];
+    const cIdx = stateCustomers.findIndex(c => c.id === customerId);
+    if (customer) {
+        if (cIdx >= 0) stateCustomers[cIdx] = customer;
+        else stateCustomers.push(customer);
+    } else if (!custRes.error && cIdx >= 0) {
+        stateCustomers.splice(cIdx, 1);
+    }
+
+    // 2. Update stateFeeHistory for this customer
+    if (!histRes.error && Array.isArray(histRes.data)) {
+        const others = (Array.isArray(stateFeeHistory) ? stateFeeHistory : []).filter(h => h.customer_id !== customerId);
+        stateFeeHistory = others.concat(histRes.data);
+    }
+
+    // 3. Update statePayments for this customer
+    if (!payRes.error && Array.isArray(payRes.data)) {
+        const otherPays = (Array.isArray(statePayments) ? statePayments : []).filter(p => p.customer_id !== customerId);
+        statePayments = payRes.data.concat(otherPays);
+    }
+
+    // 4. Update stateExemptions for this customer
+    if (!exRes.error && Array.isArray(exRes.data)) {
+        const otherEx = (Array.isArray(stateExemptions) ? stateExemptions : []).filter(e => e.customer_id !== customerId);
+        stateExemptions = exRes.data.concat(otherEx);
+    }
+
+    // 5. Rebuild stateMonthlyStatusRaw & stateMonthlyStatusMeta for this customer
+    if (!statusRes.error && Array.isArray(statusRes.data)) {
+        if (!stateMonthlyStatusRaw || typeof stateMonthlyStatusRaw !== 'object') stateMonthlyStatusRaw = {};
+        if (!stateMonthlyStatusMeta || typeof stateMonthlyStatusMeta !== 'object') stateMonthlyStatusMeta = {};
+
+        const custMs = {};
+        const custMeta = {};
+
+        statusRes.data.forEach(row => {
+            if (!custMs[row.fiscal_year]) custMs[row.fiscal_year] = {};
+            custMs[row.fiscal_year][row.month_key] = row.status;
+
+            if (!custMeta[row.fiscal_year]) custMeta[row.fiscal_year] = {};
+            custMeta[row.fiscal_year][row.month_key] = {
+                updated_at: row.updated_at || null,
+                payment_id: row.payment_id || null
+            };
+        });
+
+        // Merge exemptions for this customer
+        const custExemptions = (!exRes.error && Array.isArray(exRes.data)) ? exRes.data : [];
+        custExemptions.forEach(ex => {
+            if (!custMs[ex.fiscal_year]) custMs[ex.fiscal_year] = {};
+            if (Array.isArray(ex.month_keys)) {
+                ex.month_keys.forEach(k => {
+                    custMs[ex.fiscal_year][k] = 'exempted';
+                });
+            }
+        });
+
+        stateMonthlyStatusRaw[customerId] = custMs;
+        stateMonthlyStatusMeta[customerId] = custMeta;
+
+        // Apply start_date exemptions for this customer
+        const tempWrapper = { [customerId]: custMs };
+        applyStartDateExemptions(tempWrapper, customer ? [customer] : []);
+        stateMonthlyStatusRaw[customerId] = tempWrapper[customerId];
+
+        if (!stateMonthlyStatus || typeof stateMonthlyStatus !== 'object') stateMonthlyStatus = {};
+        stateMonthlyStatus[customerId] = JSON.parse(JSON.stringify(stateMonthlyStatusRaw[customerId]));
+    }
+
+    return {
+        customer,
+        feeHistory: histRes.data || [],
+        monthlyStatus: (stateMonthlyStatusRaw || {})[customerId] || {},
+        payments: payRes.data || [],
+        exemptions: exRes.data || []
+    };
 }
 
 // ============================================
@@ -347,19 +531,23 @@ function getWasteCustomers() {
 // ============================================
 let stateFeeHistory = null;
 async function fetchWasteFeeHistory() {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { data, error } = await fetchAllFromSupabase('waste_fee_history', 'id', true);
         if (!error && data) {
             stateFeeHistory = data;
-            saveWasteData('feeHistory', data);
-            return;
+            return data;
         }
+        console.error('Supabase fetch fee history error:', error);
+        return stateFeeHistory || [];
     }
     stateFeeHistory = getWasteData('feeHistory');
+    return stateFeeHistory;
 }
 
 function getFeeHistory(customerId) {
-    let all = stateFeeHistory !== null ? stateFeeHistory : getWasteData('feeHistory');
+    let all = stateFeeHistory !== null
+        ? stateFeeHistory
+        : (isSupabaseConnected() ? [] : getWasteData('feeHistory'));
     if (!customerId) return all;
     return all.filter(h => h.customer_id === customerId);
 }
@@ -474,7 +662,7 @@ function getSortedFeeHistory(customerId) {
     return collapsed;
 }
 
-function addFeeHistoryEntry(customerId, oldFee, newFee, changeDate) {
+async function addFeeHistoryEntry(customerId, oldFee, newFee, changeDate) {
     const info = parseFeeChangeDateInfo(changeDate);
 
     const entry = {
@@ -486,11 +674,20 @@ function addFeeHistoryEntry(customerId, oldFee, newFee, changeDate) {
         effective_fiscal_year: info.fiscalYear
     };
 
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-        supabaseClient.from('waste_fee_history').insert([entry]).then(({error}) => {
-            if (error) console.error('Error inserting fee history', error);
-            else fetchWasteFeeHistory(); // update state
-        });
+    if (isSupabaseConnected()) {
+        const { data: inserted, error } = await supabaseClient
+            .from('waste_fee_history')
+            .insert([entry])
+            .select();
+        if (error) {
+            console.error('Error inserting fee history', error);
+        } else if (inserted && inserted.length > 0) {
+            if (!Array.isArray(stateFeeHistory)) stateFeeHistory = [];
+            stateFeeHistory.push(inserted[0]);
+            return inserted[0];
+        }
+        await fetchWasteFeeHistory();
+        return entry;
     }
 
     entry.id = 'FH' + Date.now() + Math.random().toString(36).slice(-3);
@@ -499,8 +696,39 @@ function addFeeHistoryEntry(customerId, oldFee, newFee, changeDate) {
     const all = getWasteData('feeHistory');
     all.push(entry);
     saveWasteData('feeHistory', all);
-    if (stateFeeHistory) stateFeeHistory.push(entry);
+    if (!Array.isArray(stateFeeHistory)) stateFeeHistory = [];
+    stateFeeHistory.push(entry);
     return entry;
+}
+
+/**
+ * หา IDs ของแถวประวัติค่าธรรมเนียมที่หักล้างกันเองในเดือนเดียวกัน (เช่น 25->40 แล้วกลับ 40->25 ในเดือนเดียวกัน)
+ */
+function findCancelledOutHistoryIds(rawHist) {
+    if (!Array.isArray(rawHist) || rawHist.length < 2) return [];
+    const groups = [];
+    for (const entry of rawHist) {
+        const effTime = getEntryEffectiveDate(entry).getTime();
+        const prevGroup = groups.length > 0 ? groups[groups.length - 1] : null;
+        if (prevGroup && prevGroup.effTime === effTime) {
+            prevGroup.entries.push(entry);
+        } else {
+            groups.push({ effTime, entries: [entry] });
+        }
+    }
+
+    const redundantIds = [];
+    let runningFee = null;
+    for (const g of groups) {
+        const startFee = runningFee !== null ? runningFee : Number(g.entries[0].old_fee);
+        const endFee = Number(g.entries[g.entries.length - 1].new_fee);
+        if (startFee === endFee) {
+            g.entries.forEach(e => { if (e.id) redundantIds.push(e.id); });
+        } else {
+            runningFee = endFee;
+        }
+    }
+    return redundantIds;
 }
 
 /**
@@ -565,7 +793,7 @@ function getMonthFeeDetails(customerId, monthKey, fiscalYear, monthStatus = null
     // ตรวจสอบสถานะการชำระของเดือนนี้
     let status = monthStatus;
     if (!status) {
-        const ms = typeof stateMonthlyStatus === 'object' && stateMonthlyStatus !== null ? stateMonthlyStatus : {};
+        const ms = typeof getMonthlyStatus === 'function' ? getMonthlyStatus() : (stateMonthlyStatus || {});
         status = ((ms[customerId] || {})[fiscalYear] || {})[monthKey] || 'unpaid';
     }
 
@@ -669,6 +897,14 @@ function getFeeForMonth(customerId, monthKey, fiscalYear) {
  * ปรับปรุงราคาลูกค้าทั้งหมดแบบ Batch ตามประเภทค่าธรรมเนียมปัจจุบัน โดยเริ่มมีผลตั้งแต่เดือนและปีที่เลือกเป็นต้นไป
  */
 async function bulkSyncCustomersFeesDB(changeDate) {
+    // ดึงข้อมูลล่าสุดจาก Supabase เสมอก่อนคำนวณเพื่อป้องกันข้อมูลค้างจาก cache
+    if (isSupabaseConnected()) {
+        await Promise.all([
+            fetchWasteFeeTypes(),
+            fetchWasteCustomers()
+        ]);
+    }
+
     const info = parseFeeChangeDateInfo(changeDate);
     const customers = getWasteCustomers();
     const fees = getWasteFeeTypes();
@@ -692,7 +928,13 @@ async function bulkSyncCustomersFeesDB(changeDate) {
             customersToUpdate.push(updatedCustomer);
         }
 
-        const rawHist = getRawSortedFeeHistory(c.id);
+        const fullRawHist = getRawSortedFeeHistory(c.id);
+        // 1. ล้างรายการที่หักล้างกันเองในเดือนเดียวกัน (เช่น 25->40 แล้วกลับ 40->25 ในเดือนเดียวกัน)
+        const redundantIds = findCancelledOutHistoryIds(fullRawHist);
+        const redundantSet = new Set(redundantIds);
+        redundantIds.forEach(id => historyIdsToDelete.push(id));
+
+        const rawHist = fullRawHist.filter(h => !redundantSet.has(h.id));
         const targetEffTime = info.effectiveDate.getTime();
         const earlierEntries = rawHist.filter(h => getEntryEffectiveDate(h).getTime() < targetEffTime);
         const sameAndLaterEntries = rawHist.filter(h => getEntryEffectiveDate(h).getTime() >= targetEffTime);
@@ -734,7 +976,7 @@ async function bulkSyncCustomersFeesDB(changeDate) {
             const lastEntry = rawHist[rawHist.length - 1];
             if (currentFee !== targetFee) {
                 if (Number(lastEntry.old_fee) === targetFee) {
-                    // เปลี่ยนกลับมายอดเดิมของรายการล่าสุด
+                    // เปลี่ยนกลับมายอดเดิมของรายการล่าสุด -> ลบรายการปรับราคาที่ถูกยกเลิกออก
                     if (lastEntry.id) historyIdsToDelete.push(lastEntry.id);
                 } else {
                     historyToInsert.push({
@@ -763,16 +1005,17 @@ async function bulkSyncCustomersFeesDB(changeDate) {
         }
     });
 
+    const uniqueDeleteIds = [...new Set(historyIdsToDelete)];
     const chunkSize = 500;
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         for (let i = 0; i < customersToUpdate.length; i += chunkSize) {
             const chunk = customersToUpdate.slice(i, i + chunkSize);
             const { error } = await supabaseClient.from('waste_customers').upsert(chunk, { onConflict: 'id' });
             if (error) console.error('Error bulk updating customers:', error);
         }
 
-        if (historyIdsToDelete.length > 0) {
-            const dbIdsToDelete = historyIdsToDelete.filter(id => !String(id).startsWith('FH'));
+        if (uniqueDeleteIds.length > 0) {
+            const dbIdsToDelete = uniqueDeleteIds.filter(id => !String(id).startsWith('FH'));
             for (let i = 0; i < dbIdsToDelete.length; i += chunkSize) {
                 const chunkIds = dbIdsToDelete.slice(i, i + chunkSize);
                 if (chunkIds.length > 0) {
@@ -806,41 +1049,39 @@ async function bulkSyncCustomersFeesDB(changeDate) {
                 if (error) console.error('Error updating fee history:', error);
             }
         }
-    }
 
-    // Update local cache
-    if (customersToUpdate.length > 0) {
-        const updateMap = {};
-        customersToUpdate.forEach(u => { updateMap[u.id] = u; });
-        const updatedAllCustomers = customers.map(c => updateMap[c.id] ? updateMap[c.id] : c);
-        saveWasteData('customers', updatedAllCustomers);
-        stateCustomers = updatedAllCustomers;
-    }
-
-    if (historyIdsToDelete.length > 0 || historyToInsert.length > 0 || historyToUpdate.length > 0) {
-        const deleteSet = new Set(historyIdsToDelete);
-        let localHistory = (stateFeeHistory || getWasteData('feeHistory')).filter(h => !deleteSet.has(h.id));
-        historyToInsert.forEach((h, idx) => {
-            localHistory.push({
-                ...h,
-                id: 'FH' + Date.now() + '_' + idx,
-                created_at: nowIso
-            });
-        });
-        saveWasteData('feeHistory', localHistory);
-        stateFeeHistory = localHistory;
-    }
-
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
         await Promise.all([
             fetchWasteCustomers(),
             fetchWasteFeeHistory()
         ]);
+    } else {
+        // Offline localStorage fallback
+        if (customersToUpdate.length > 0) {
+            const updateMap = {};
+            customersToUpdate.forEach(u => { updateMap[u.id] = u; });
+            const updatedAllCustomers = customers.map(c => updateMap[c.id] ? updateMap[c.id] : c);
+            saveWasteData('customers', updatedAllCustomers);
+            stateCustomers = updatedAllCustomers;
+        }
+
+        if (uniqueDeleteIds.length > 0 || historyToInsert.length > 0 || historyToUpdate.length > 0) {
+            const deleteSet = new Set(uniqueDeleteIds);
+            let localHistory = (stateFeeHistory || getWasteData('feeHistory')).filter(h => !deleteSet.has(h.id));
+            historyToInsert.forEach((h, idx) => {
+                localHistory.push({
+                    ...h,
+                    id: 'FH' + Date.now() + '_' + idx,
+                    created_at: nowIso
+                });
+            });
+            saveWasteData('feeHistory', localHistory);
+            stateFeeHistory = localHistory;
+        }
     }
 
     return {
         updatedCount: customersToUpdate.length,
-        dateUpdatedCount: historyToUpdate.length + historyIdsToDelete.length,
+        dateUpdatedCount: historyToUpdate.length + uniqueDeleteIds.length,
         effectiveMonthLabel: info.effectiveMonthLabel,
         calYearBE: info.calYearBE,
         fiscalYear: info.fiscalYear
@@ -852,11 +1093,44 @@ async function saveWasteCustomerDB(data) {
     const feeChangeDate = data.fee_change_date;
     delete data.fee_change_date;
 
+    // Fetch fresh customer + history from Supabase before deciding history changes
+    if (isSupabaseConnected() && data.id) {
+        const [custRes, histRes] = await Promise.all([
+            supabaseClient.from('waste_customers').select('*').eq('id', data.id).maybeSingle(),
+            supabaseClient.from('waste_fee_history').select('*').eq('customer_id', data.id).order('id', { ascending: true })
+        ]);
+        if (!custRes.error && custRes.data) {
+            if (!Array.isArray(stateCustomers)) stateCustomers = [];
+            const idx = stateCustomers.findIndex(c => c.id === data.id);
+            if (idx >= 0) stateCustomers[idx] = custRes.data;
+            else stateCustomers.push(custRes.data);
+        }
+        if (!histRes.error && Array.isArray(histRes.data)) {
+            const others = (Array.isArray(stateFeeHistory) ? stateFeeHistory : []).filter(h => h.customer_id !== data.id);
+            stateFeeHistory = others.concat(histRes.data);
+        }
+    }
+
     // Detect fee change and record/clean history
     const existing = getWasteCustomers().find(c => c.id === data.id);
+    const fullRawHist = getRawSortedFeeHistory(data.id);
+
+    // Clean any redundant same-month cancelled-out history pairs first
+    const redundantIds = findCancelledOutHistoryIds(fullRawHist);
+    if (redundantIds.length > 0) {
+        if (isSupabaseConnected()) {
+            const dbIds = redundantIds.filter(id => !String(id).startsWith('FH'));
+            if (dbIds.length > 0) await supabaseClient.from('waste_fee_history').delete().in('id', dbIds);
+        }
+        const redSet = new Set(redundantIds);
+        stateFeeHistory = (stateFeeHistory || []).filter(h => !redSet.has(h.id));
+        if (!isSupabaseConnected()) saveWasteData('feeHistory', stateFeeHistory);
+    }
+
+    const rawHist = getRawSortedFeeHistory(data.id);
+
     if (existing && Number(existing.fee) !== Number(data.fee)) {
         const info = parseFeeChangeDateInfo(feeChangeDate);
-        const rawHist = getRawSortedFeeHistory(data.id);
         const targetEffTime = info.effectiveDate.getTime();
         const earlierEntries = rawHist.filter(h => getEntryEffectiveDate(h).getTime() < targetEffTime);
         const sameAndLaterEntries = rawHist.filter(h => getEntryEffectiveDate(h).getTime() >= targetEffTime);
@@ -868,42 +1142,73 @@ async function saveWasteCustomerDB(data) {
 
             if (feeBeforeTargetMonth === Number(data.fee)) {
                 const idsToDel = sameAndLaterEntries.map(h => h.id).filter(Boolean);
-                if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+                if (isSupabaseConnected()) {
                     const dbIds = idsToDel.filter(id => !String(id).startsWith('FH'));
                     if (dbIds.length > 0) await supabaseClient.from('waste_fee_history').delete().in('id', dbIds);
                 }
                 const delSet = new Set(idsToDel);
-                stateFeeHistory = (stateFeeHistory || getWasteData('feeHistory')).filter(h => !delSet.has(h.id));
-                saveWasteData('feeHistory', stateFeeHistory);
+                stateFeeHistory = (stateFeeHistory || []).filter(h => !delSet.has(h.id));
+                if (!isSupabaseConnected()) saveWasteData('feeHistory', stateFeeHistory);
             } else {
-                addFeeHistoryEntry(data.id, feeBeforeTargetMonth, data.fee, feeChangeDate);
+                // Remove extra entries in same/later month and record clean single transition
+                const idsToDel = sameAndLaterEntries.map(h => h.id).filter(Boolean);
+                if (isSupabaseConnected()) {
+                    const dbIds = idsToDel.filter(id => !String(id).startsWith('FH'));
+                    if (dbIds.length > 0) await supabaseClient.from('waste_fee_history').delete().in('id', dbIds);
+                }
+                const delSet = new Set(idsToDel);
+                stateFeeHistory = (stateFeeHistory || []).filter(h => !delSet.has(h.id));
+                await addFeeHistoryEntry(data.id, feeBeforeTargetMonth, data.fee, feeChangeDate);
+            }
+        } else if (earlierEntries.length > 0) {
+            // Check if reverting back to the old_fee of the most recent active change
+            const activeHist = getSortedFeeHistory(data.id);
+            const lastActive = activeHist.length > 0 ? activeHist[activeHist.length - 1] : null;
+            if (lastActive && Number(lastActive.old_fee) === Number(data.fee)) {
+                const lastActiveEffTime = getEntryEffectiveDate(lastActive).getTime();
+                const toDelete = rawHist.filter(h => getEntryEffectiveDate(h).getTime() >= lastActiveEffTime);
+                const idsToDel = toDelete.map(h => h.id).filter(Boolean);
+                if (isSupabaseConnected()) {
+                    const dbIds = idsToDel.filter(id => !String(id).startsWith('FH'));
+                    if (dbIds.length > 0) await supabaseClient.from('waste_fee_history').delete().in('id', dbIds);
+                }
+                const delSet = new Set(idsToDel);
+                stateFeeHistory = (stateFeeHistory || []).filter(h => !delSet.has(h.id));
+                if (!isSupabaseConnected()) saveWasteData('feeHistory', stateFeeHistory);
+            } else {
+                await addFeeHistoryEntry(data.id, existing.fee, data.fee, feeChangeDate);
             }
         } else {
-            addFeeHistoryEntry(data.id, existing.fee, data.fee, feeChangeDate);
+            await addFeeHistoryEntry(data.id, existing.fee, data.fee, feeChangeDate);
         }
     } else if (existing && feeChangeDate) {
-        // หากราคาเท่าเดิมแต่มีการแก้ไขวันที่มีผลปรับค่าธรรมเนียมของลูกค้ารายนี้
-        const custHist = getRawSortedFeeHistory(data.id);
-        if (custHist && custHist.length > 0) {
-            const latest = custHist[custHist.length - 1];
+        // หากราคาเท่าเดิมแต่ผู้ใช้จงใจแก้ไขวันที่มีผลปรับค่าธรรมเนียมของลูกค้ารายนี้
+        // ให้แก้ไขเฉพาะรายการที่ยังมีผลจริง (active collapsed history) เท่านั้น ไม่ไปแตะรายการที่ถูกหักล้างไปแล้ว
+        const activeHist = getSortedFeeHistory(data.id);
+        if (activeHist && activeHist.length > 0) {
+            const latestActive = activeHist[activeHist.length - 1];
             const info = parseFeeChangeDateInfo(feeChangeDate);
-            if (Number(latest.new_fee) === Number(data.fee) && latest.change_date !== info.changeDate) {
-                latest.change_date = info.changeDate;
-                latest.effective_month = info.effectiveMonth;
-                latest.effective_fiscal_year = info.fiscalYear;
-                if (typeof supabaseClient !== 'undefined' && supabaseClient && latest.id && !String(latest.id).startsWith('FH')) {
+            const currentLatestDate = String(latestActive.change_date || '').split('T')[0];
+            if (Number(latestActive.new_fee) === Number(data.fee) && currentLatestDate !== info.changeDate) {
+                if (isSupabaseConnected() && latestActive.id && !String(latestActive.id).startsWith('FH')) {
                     await supabaseClient.from('waste_fee_history').update({
                         change_date: info.changeDate,
                         effective_month: info.effectiveMonth,
                         effective_fiscal_year: info.fiscalYear
-                    }).eq('id', latest.id);
+                    }).eq('id', latestActive.id);
                 }
-                saveWasteData('feeHistory', stateFeeHistory || getWasteData('feeHistory'));
+                const targetInState = (stateFeeHistory || []).find(h => h.id === latestActive.id);
+                if (targetInState) {
+                    targetInState.change_date = info.changeDate;
+                    targetInState.effective_month = info.effectiveMonth;
+                    targetInState.effective_fiscal_year = info.fiscalYear;
+                }
+                if (!isSupabaseConnected()) saveWasteData('feeHistory', stateFeeHistory || []);
             }
         }
     }
 
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { data: exist } = await supabaseClient.from('waste_customers').select('id').eq('id', data.id);
         if (exist && exist.length > 0) {
             const { error } = await supabaseClient.from('waste_customers').update(data).eq('id', data.id);
@@ -912,33 +1217,40 @@ async function saveWasteCustomerDB(data) {
             const { error } = await supabaseClient.from('waste_customers').insert([data]);
             if (error) console.error('Error inserting customer to Supabase:', error);
         }
+        await fetchWasteCustomers(); // Update state from Supabase
+        return;
     }
-    // Backup to local storage
+
+    // Offline localStorage fallback
     const customers = getWasteData('customers');
     const idx = customers.findIndex(c => c.id === data.id);
     if (idx >= 0) customers[idx] = data; else customers.push(data);
     saveWasteData('customers', customers);
-    await fetchWasteCustomers(); // Update state
+    stateCustomers = customers;
 }
 
 async function deleteWasteCustomerDB(id) {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { error } = await supabaseClient.from('waste_customers').delete().eq('id', id);
         if (error) console.error('Error deleting customer in Supabase:', error);
+        await fetchWasteCustomers();
+        return;
     }
     const customers = getWasteData('customers').filter(c => c.id !== id);
     saveWasteData('customers', customers);
-    await fetchWasteCustomers();
+    stateCustomers = customers;
 }
 
 async function deleteWasteFeeTypeDB(id) {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { error } = await supabaseClient.from('waste_fee_types').delete().eq('id', id);
         if (error) console.error('Error deleting fee type in Supabase:', error);
+        await fetchWasteFeeTypes();
+        return;
     }
     const fees = getWasteData('feeTypes').filter(c => c.id !== id);
     saveWasteData('feeTypes', fees);
-    await fetchWasteFeeTypes();
+    stateFeeTypes = fees;
 }
 
 // Keep sync wrapper for backward compatibility where needed
@@ -951,27 +1263,27 @@ function saveWasteCustomers(d) {
 // PAYMENTS — Supabase CRUD
 // ============================================
 async function fetchWastePayments() {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { data, error } = await fetchAllFromSupabase('waste_payments', 'created_at', false);
         if (!error && data) {
-            // Convert months_paid from Postgres text[] to JS array (already handled by supabase-js)
             statePayments = data;
-            saveWasteData('payments', data); // backup
             return data;
-        } else {
-            console.warn('Supabase fetch payments error, falling back to localStorage', error);
         }
+        console.error('Supabase fetch payments error:', error);
+        return statePayments || [];
     }
     statePayments = getWasteData('payments');
     return statePayments;
 }
 
 function getWastePayments() {
-    return statePayments !== null ? statePayments : getWasteData('payments');
+    if (statePayments !== null) return statePayments;
+    if (isSupabaseConnected()) return [];
+    return getWasteData('payments');
 }
 
 async function saveWastePaymentDB(payment) {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         // Ensure months_paid is an array for Postgres text[]
         const record = {
             id: payment.id,
@@ -1000,8 +1312,15 @@ async function saveWastePaymentDB(payment) {
             }
             throw error;
         }
+        // Update live in-memory statePayments directly (never overwrite with stale localStorage)
+        if (!Array.isArray(statePayments)) statePayments = [];
+        const idx = statePayments.findIndex(p => p.id === payment.id);
+        if (idx >= 0) statePayments[idx] = { ...statePayments[idx], ...payment };
+        else statePayments.unshift(payment);
+        return;
     }
-    // Backup to localStorage safely (Prevent QuotaExceededError from breaking flow)
+
+    // Offline localStorage fallback
     try {
         const payments = getWasteData('payments');
         if (Array.isArray(payments)) {
@@ -1022,10 +1341,24 @@ function saveWastePayments(d) { saveWasteData('payments', d); statePayments = d;
 // ============================================
 let stateMonthlyStatusMeta = {};
 
+function cloneMonthlyStatusMap(src) {
+    const out = {};
+    if (!src || typeof src !== 'object') return out;
+    Object.keys(src).forEach(cid => {
+        const years = src[cid];
+        if (!years || typeof years !== 'object') return;
+        out[cid] = {};
+        Object.keys(years).forEach(fy => {
+            out[cid][fy] = { ...(years[fy] || {}) };
+        });
+    });
+    return out;
+}
+
 async function fetchMonthlyStatus() {
     let ms = {};
     let msMeta = {};
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const fetchStatusPromise = fetchAllFromSupabase('waste_monthly_status', 'id', true);
         const fetchExemptionsPromise = typeof fetchWasteExemptions === 'function' ? fetchWasteExemptions() : Promise.resolve(getWasteExemptions());
         
@@ -1048,8 +1381,9 @@ async function fetchMonthlyStatus() {
                 };
             });
         } else if (error) {
-            console.warn('Supabase fetch monthly status error, falling back to localStorage', error);
-            ms = getMonthlyStatusLocal();
+            console.error('Supabase fetch monthly status error:', error);
+            ms = stateMonthlyStatusRaw ? cloneMonthlyStatusMap(stateMonthlyStatusRaw) : {};
+            msMeta = stateMonthlyStatusMeta || {};
         }
         
         // Merge exemptions into ms
@@ -1083,14 +1417,15 @@ async function fetchMonthlyStatus() {
     ms = applyStartDateExemptions(ms);
 
     stateMonthlyStatusMeta = msMeta;
+    stateMonthlyStatusRaw = cloneMonthlyStatusMap(ms);
     stateMonthlyStatus = ms;
-    saveMonthlyStatus(ms); // backup
+    if (!isSupabaseConnected()) saveMonthlyStatus(ms);
     return ms;
 }
 
 function getMonthlyStatusLocal() {
     try { 
-        const ms = JSON.parse(localStorage.getItem(STORAGE_KEYS.monthlyStatus)) || {}; 
+        let ms = JSON.parse(localStorage.getItem(STORAGE_KEYS.monthlyStatus)) || {}; 
         const firstCustomer = Object.keys(ms)[0];
         if (firstCustomer && typeof ms[firstCustomer] !== 'object') {
             console.warn("Old monthly_status data format detected. Re-initializing.");
@@ -1140,7 +1475,7 @@ function reconcileMonthlyStatusFromPayments(ms) {
     });
     
     payments.forEach(p => {
-        if (p.status === 'cancelled') return;
+        if (p.status === 'cancelled' || p.status === 'rejected') return;
         
         let pm = p.months_paid;
         if (typeof pm === 'string') {
@@ -1218,8 +1553,9 @@ function reconcileMonthlyStatusFromPayments(ms) {
 
 function getMonthlyStatus() { 
     let ms;
-    if (stateMonthlyStatus) ms = stateMonthlyStatus;
-    else if (typeof supabaseClient !== 'undefined' && supabaseClient) ms = {};
+    if (stateMonthlyStatusRaw) ms = cloneMonthlyStatusMap(stateMonthlyStatusRaw);
+    else if (stateMonthlyStatus) ms = cloneMonthlyStatusMap(stateMonthlyStatus);
+    else if (isSupabaseConnected()) ms = {};
     else ms = getMonthlyStatusLocal();
     
     return reconcileMonthlyStatusFromPayments(ms);
@@ -1227,7 +1563,7 @@ function getMonthlyStatus() {
 
 async function saveMonthlyStatusDB(customerId, fiscalYear, monthKey, status, paymentId) {
     const nowIso = new Date().toISOString();
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { error } = await supabaseClient
             .from('waste_monthly_status')
             .upsert({
@@ -1240,31 +1576,36 @@ async function saveMonthlyStatusDB(customerId, fiscalYear, monthKey, status, pay
             }, { onConflict: 'customer_id,fiscal_year,month_key' });
         if (error) console.error('Error saving monthly status to Supabase:', error);
     }
-    // Also update local cache safely
-    try {
-        const ms = getMonthlyStatus();
-        if (!ms[customerId]) ms[customerId] = {};
-        if (!ms[customerId][fiscalYear]) ms[customerId][fiscalYear] = {};
-        ms[customerId][fiscalYear][monthKey] = status;
 
-        if (!stateMonthlyStatusMeta[customerId]) stateMonthlyStatusMeta[customerId] = {};
-        if (!stateMonthlyStatusMeta[customerId][fiscalYear]) stateMonthlyStatusMeta[customerId][fiscalYear] = {};
-        stateMonthlyStatusMeta[customerId][fiscalYear][monthKey] = {
-            updated_at: nowIso,
-            payment_id: paymentId || null
-        };
+    // Update in-memory raw state directly
+    if (!stateMonthlyStatusRaw || typeof stateMonthlyStatusRaw !== 'object') stateMonthlyStatusRaw = {};
+    if (!stateMonthlyStatusRaw[customerId]) stateMonthlyStatusRaw[customerId] = {};
+    if (!stateMonthlyStatusRaw[customerId][fiscalYear]) stateMonthlyStatusRaw[customerId][fiscalYear] = {};
+    stateMonthlyStatusRaw[customerId][fiscalYear][monthKey] = status;
 
-        stateMonthlyStatus = ms;
-        saveMonthlyStatus(ms);
-    } catch (err) {
-        console.warn('Failed to backup monthly status to local storage', err);
+    if (!stateMonthlyStatus || typeof stateMonthlyStatus !== 'object') stateMonthlyStatus = {};
+    if (!stateMonthlyStatus[customerId]) stateMonthlyStatus[customerId] = {};
+    if (!stateMonthlyStatus[customerId][fiscalYear]) stateMonthlyStatus[customerId][fiscalYear] = {};
+    stateMonthlyStatus[customerId][fiscalYear][monthKey] = status;
+
+    if (!stateMonthlyStatusMeta[customerId]) stateMonthlyStatusMeta[customerId] = {};
+    if (!stateMonthlyStatusMeta[customerId][fiscalYear]) stateMonthlyStatusMeta[customerId][fiscalYear] = {};
+    stateMonthlyStatusMeta[customerId][fiscalYear][monthKey] = {
+        updated_at: nowIso,
+        payment_id: paymentId || null
+    };
+
+    if (!isSupabaseConnected()) {
+        saveMonthlyStatus(stateMonthlyStatusRaw);
     }
 }
 
 function saveMonthlyStatus(d) { 
+    stateMonthlyStatusRaw = cloneMonthlyStatusMap(d);
+    stateMonthlyStatus = d;
+    if (isSupabaseConnected()) return;
     try {
         localStorage.setItem(STORAGE_KEYS.monthlyStatus, JSON.stringify(d)); 
-        stateMonthlyStatus = d;
     } catch (e) {
         console.warn('Local storage quota exceeded for monthly status. Skipping local cache.');
     }
@@ -1274,24 +1615,27 @@ function saveMonthlyStatus(d) {
 // STAFF — Supabase CRUD
 // ============================================
 async function fetchWasteStaff() {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { data, error } = await supabaseClient
             .from('waste_staff')
             .select('*')
             .order('id', { ascending: true });
         if (!error && data) {
             stateStaff = data;
-            saveWasteData('staff', data);
             return data;
-        } else if (error) {
-            console.warn('Supabase fetch staff error, falling back to localStorage', error);
         }
+        console.error('Supabase fetch staff error:', error);
+        return stateStaff || [];
     }
     stateStaff = getWasteData('staff');
     return stateStaff;
 }
 
-function getWasteStaff() { return stateStaff !== null ? stateStaff : getWasteData('staff'); }
+function getWasteStaff() {
+    if (stateStaff !== null) return stateStaff;
+    if (isSupabaseConnected()) return [];
+    return getWasteData('staff');
+}
 function saveWasteStaff(d) { saveWasteData('staff', d); stateStaff = d; }
 
 // GAS URL สำหรับอัปโหลดรูปภาพพนักงาน (ให้ User นำ Web App URL มาใส่ที่นี่)
@@ -1328,7 +1672,7 @@ async function uploadWasteStaffImage(base64Data, filename) {
 }
 
 async function saveWasteStaffDB(data) {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         // อัปเดตข้อมูลใน Supabase
         // ทำการลบค่าที่เป็น null หรือ undefined ออกก่อนส่ง (กันพลาด)
         Object.keys(data).forEach(key => { if (data[key] === undefined) delete data[key]; });
@@ -1339,8 +1683,10 @@ async function saveWasteStaffDB(data) {
             Swal.fire('เกิดข้อผิดพลาดฐานข้อมูล', error.message || JSON.stringify(error), 'error');
             return false;
         }
+        await fetchWasteStaff();
+        return true;
     }
-    // Update local cache
+    if (!Array.isArray(stateStaff)) stateStaff = getWasteData('staff');
     const idx = stateStaff.findIndex(s => s.id === data.id);
     if (idx >= 0) stateStaff[idx] = data;
     else stateStaff.push(data);
@@ -1349,75 +1695,89 @@ async function saveWasteStaffDB(data) {
 }
 
 async function deleteWasteStaffDB(id) {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { error } = await supabaseClient.from('waste_staff').delete().eq('id', id);
         if (error) {
             console.error('Error deleting waste_staff from Supabase', error);
             showToast('เกิดข้อผิดพลาดในการลบข้อมูล', 'danger');
             return false;
         }
+        await fetchWasteStaff();
+        return true;
     }
-    stateStaff = stateStaff.filter(s => s.id !== id);
+    stateStaff = (stateStaff || []).filter(s => s.id !== id);
     saveWasteStaff(stateStaff);
     return true;
 }
 
 async function fetchRegisterRequestsDB() {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { data, error } = await supabaseClient.from('waste_register_requests').select('*').order('created_at', {ascending: false});
         if (!error && data) {
             stateRegisterReqs = data;
             return data;
-        } else {
-            console.warn('Supabase fetch register reqs error', error);
         }
+        console.error('Supabase fetch register reqs error:', error);
+        return stateRegisterReqs || [];
     }
     stateRegisterReqs = getWasteData('registerReqs');
     return stateRegisterReqs;
 }
 
-function getRegisterRequests() { return stateRegisterReqs !== null ? stateRegisterReqs : getWasteData('registerReqs'); }
+function getRegisterRequests() {
+    if (stateRegisterReqs !== null) return stateRegisterReqs;
+    if (isSupabaseConnected()) return [];
+    return getWasteData('registerReqs');
+}
 
 async function saveRegisterRequestDB(data) {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { error } = await supabaseClient.from('waste_register_requests').upsert(data);
         if (error) console.error('Error saving register req to Supabase:', error);
+        await fetchRegisterRequestsDB();
+        return;
     }
     const reqs = getWasteData('registerReqs');
     const idx = reqs.findIndex(r => r.id === data.id);
     if (idx >= 0) reqs[idx] = data; else reqs.push(data);
     saveWasteData('registerReqs', reqs);
-    await fetchRegisterRequestsDB();
+    stateRegisterReqs = reqs;
 }
 
 function saveRegisterRequests(d) { saveWasteData('registerReqs', d); stateRegisterReqs = d; }
-function getCancelRequests() { return stateCancelReqs !== null ? stateCancelReqs : getWasteData('cancelReqs'); }
+function getCancelRequests() {
+    if (stateCancelReqs !== null) return stateCancelReqs;
+    if (isSupabaseConnected()) return [];
+    return getWasteData('cancelReqs');
+}
 function saveCancelRequests(d) { saveWasteData('cancelReqs', d); stateCancelReqs = d; }
 
 async function fetchCancelRequestsDB() {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { data, error } = await supabaseClient.from('waste_cancel_requests').select('*').order('created_at', {ascending: false});
         if (!error && data) {
             stateCancelReqs = data;
             return data;
-        } else {
-            console.warn('Supabase fetch cancel reqs error', error);
         }
+        console.error('Supabase fetch cancel reqs error:', error);
+        return stateCancelReqs || [];
     }
     stateCancelReqs = getWasteData('cancelReqs');
     return stateCancelReqs;
 }
 
 async function saveCancelRequestDB(data) {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { error } = await supabaseClient.from('waste_cancel_requests').upsert(data);
         if (error) console.error('Error saving cancel req to Supabase:', error);
+        await fetchCancelRequestsDB();
+        return;
     }
     const reqs = getWasteData('cancelReqs');
     const idx = reqs.findIndex(r => r.id === data.id);
     if (idx >= 0) reqs[idx] = data; else reqs.push(data);
     saveWasteData('cancelReqs', reqs);
-    await fetchCancelRequestsDB();
+    stateCancelReqs = reqs;
 }
 
 // ============================================
@@ -1425,28 +1785,33 @@ async function saveCancelRequestDB(data) {
 // ============================================
 let stateExemptions = null;
 async function fetchWasteExemptions() {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { data, error } = await supabaseClient.from('waste_exemptions').select('*').order('date', {ascending: false});
         if (!error && data) {
             stateExemptions = data;
-            saveWasteData('exemptions', data);
             return data;
-        } else {
-            console.warn('Supabase fetch exemptions error', error);
         }
+        console.error('Supabase fetch exemptions error:', error);
+        return stateExemptions || [];
     }
     stateExemptions = getWasteData('exemptions');
     return stateExemptions;
 }
 
 function getWasteExemptions() {
-    return stateExemptions !== null ? stateExemptions : getWasteData('exemptions');
+    if (stateExemptions !== null) return stateExemptions;
+    if (isSupabaseConnected()) return [];
+    return getWasteData('exemptions');
 }
 
 async function saveWasteExemptionDB(data) {
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { error } = await supabaseClient.from('waste_exemptions').upsert(data);
         if (error) console.error('Error saving exemption to Supabase:', error);
+        if (!Array.isArray(stateExemptions)) stateExemptions = [];
+        const idx = stateExemptions.findIndex(r => r.id === data.id);
+        if (idx >= 0) stateExemptions[idx] = data; else stateExemptions.unshift(data);
+        return;
     }
     const exemptions = getWasteData('exemptions');
     const idx = exemptions.findIndex(r => r.id === data.id);
@@ -1460,7 +1825,7 @@ async function cancelWasteExemptionDB(id) {
     const ex = exemptions.find(e => e.id === id);
     if (!ex) return;
 
-    if (typeof supabaseClient !== 'undefined' && supabaseClient) {
+    if (isSupabaseConnected()) {
         const { error: delErr } = await supabaseClient.from('waste_exemptions').delete().eq('id', id);
         if (delErr) console.error('Error deleting exemption from Supabase:', delErr);
 
@@ -1474,24 +1839,29 @@ async function cancelWasteExemptionDB(id) {
                     .eq('status', 'exempted');
             }
         }
+        stateExemptions = exemptions.filter(e => e.id !== id);
+        if (stateMonthlyStatusRaw && stateMonthlyStatusRaw[ex.customer_id] && stateMonthlyStatusRaw[ex.customer_id][ex.fiscal_year] && Array.isArray(ex.month_keys)) {
+            ex.month_keys.forEach(k => {
+                if (stateMonthlyStatusRaw[ex.customer_id][ex.fiscal_year][k] === 'exempted') {
+                    stateMonthlyStatusRaw[ex.customer_id][ex.fiscal_year][k] = 'unpaid';
+                }
+            });
+        }
+        return;
     }
 
     const newExemptions = exemptions.filter(e => e.id !== id);
     saveWasteData('exemptions', newExemptions);
     stateExemptions = newExemptions;
     
-    const ms = getMonthlyStatusLocal(); // use local to not re-fetch yet
+    const ms = getMonthlyStatusLocal();
     if (ms[ex.customer_id] && ms[ex.customer_id][ex.fiscal_year] && Array.isArray(ex.month_keys)) {
         ex.month_keys.forEach(k => {
             if (ms[ex.customer_id][ex.fiscal_year][k] === 'exempted') {
                 ms[ex.customer_id][ex.fiscal_year][k] = 'unpaid';
             }
         });
-        try {
-            localStorage.setItem(STORAGE_KEYS.monthlyStatus, JSON.stringify(ms));
-        } catch (e) {
-            console.warn('Local storage quota exceeded for monthly status. Skipping local cache.');
-        }
+        saveMonthlyStatus(ms);
     }
 }
 
