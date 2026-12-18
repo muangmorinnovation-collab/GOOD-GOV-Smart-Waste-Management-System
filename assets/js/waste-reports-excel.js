@@ -124,12 +124,93 @@ function exportAllExcel() {
     XLSX.writeFile(wb, "รายงานรายรับทั้งหมด.xlsx");
 }
 
+function exportAdvanceExcel() {
+    if (typeof buildAdvancePaymentReportData !== 'function' || typeof getAdvanceReportCurrentOptions !== 'function') {
+        Swal.fire('เกิดข้อผิดพลาด', 'ไม่พบฟังก์ชันคำนวณรายงานผู้ชำระล่วงหน้า', 'error');
+        return;
+    }
+
+    var opts = getAdvanceReportCurrentOptions();
+    var report = buildAdvancePaymentReportData(opts);
+
+    if (report.rows.length === 0) {
+        Swal.fire('ไม่พบรายการผู้ชำระล่วงหน้า', 'ไม่มีรายการที่ชำระล่วงหน้าตามเงื่อนไขในปีงบประมาณ ' + report.fiscalYear, 'info');
+        return;
+    }
+
+    var rows = report.rows.map(function(r, idx) {
+        return {
+            'ลำดับ': idx + 1,
+            'บ้านเลขที่': r.houseNo,
+            'หมู่ที่': r.moo,
+            'ชื่อ-สกุล ผู้ชำระ': r.customerName,
+            'วันที่รับชำระ': r.dateThaiText,
+            'เลขที่ใบเสร็จ': r.receiptNoText,
+            'เดือนที่ชำระล่วงหน้า': r.advanceMonthsPlain,
+            'จำนวนเดือนล่วงหน้า': r.advanceMonthCount,
+            'ยอดเงินชำระล่วงหน้า (บาท)': r.advanceAmount,
+            'ยอดชำระรวมทั้งใบเสร็จ (บาท)': r.totalReceiptAmount
+        };
+    });
+
+    // Append Grand Total row
+    rows.push({
+        'ลำดับ': 'รวมทั้งสิ้น',
+        'บ้านเลขที่': '',
+        'หมู่ที่': '',
+        'ชื่อ-สกุล ผู้ชำระ': report.uniquePayerCount + ' ราย (' + report.receiptCount + ' ใบเสร็จ)',
+        'วันที่รับชำระ': '',
+        'เลขที่ใบเสร็จ': '',
+        'เดือนที่ชำระล่วงหน้า': '',
+        'จำนวนเดือนล่วงหน้า': report.totalAdvanceMonths,
+        'ยอดเงินชำระล่วงหน้า (บาท)': report.totalAdvanceAmount,
+        'ยอดชำระรวมทั้งใบเสร็จ (บาท)': report.totalReceiptAmount
+    });
+
+    var summaryRows = Object.keys(report.byTargetFY).sort().map(function(fy) {
+        var b = report.byTargetFY[fy];
+        return {
+            'ปีงบประมาณที่รับชำระ': report.fiscalYear,
+            'ชำระล่วงหน้าสำหรับปีงบประมาณ': fy,
+            'จำนวนผู้ชำระ (ราย)': b.payers,
+            'จำนวนเดือนล่วงหน้า (เดือน)': b.months,
+            'ยอดเงินชำระล่วงหน้า (บาท)': b.amount
+        };
+    });
+
+    summaryRows.push({
+        'ปีงบประมาณที่รับชำระ': 'รวมทั้งสิ้น',
+        'ชำระล่วงหน้าสำหรับปีงบประมาณ': '',
+        'จำนวนผู้ชำระ (ราย)': report.uniquePayerCount,
+        'จำนวนเดือนล่วงหน้า (เดือน)': report.totalAdvanceMonths,
+        'ยอดเงินชำระล่วงหน้า (บาท)': report.totalAdvanceAmount
+    });
+
+    var wb = XLSX.utils.book_new();
+    var ws1 = XLSX.utils.json_to_sheet(rows);
+    ws1['!cols'] = [
+        { wch: 10 }, { wch: 12 }, { wch: 8 }, { wch: 28 },
+        { wch: 16 }, { wch: 22 }, { wch: 42 }, { wch: 18 }, { wch: 22 }, { wch: 22 }
+    ];
+    XLSX.utils.book_append_sheet(wb, ws1, 'ทะเบียนผู้ชำระล่วงหน้า');
+
+    var ws2 = XLSX.utils.json_to_sheet(summaryRows);
+    ws2['!cols'] = [{ wch: 22 }, { wch: 28 }, { wch: 18 }, { wch: 24 }, { wch: 24 }];
+    XLSX.utils.book_append_sheet(wb, ws2, 'สรุปแยกปีงบประมาณ');
+
+    var suffix = report.moo ? ('_หมู่' + report.moo) : '';
+    XLSX.writeFile(wb, 'รายงานผู้ชำระล่วงหน้า_ปีงบ' + report.fiscalYear + suffix + '.xlsx');
+}
+
 function exportCurrentTabExcel() {
     var allTab = document.querySelector('#tabAll');
     var dailyTab = document.querySelector('#tabDaily');
     var monthlyTab = document.querySelector('#tabMonthly');
+    var advanceTab = document.querySelector('#tabAdvance');
 
-    if (allTab && allTab.classList.contains('active')) {
+    if (advanceTab && advanceTab.classList.contains('active')) {
+        exportAdvanceExcel();
+    } else if (allTab && allTab.classList.contains('active')) {
         exportAllExcel();
     } else if (dailyTab && dailyTab.classList.contains('active')) {
         exportDailyExcel();
