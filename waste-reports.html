@@ -26,7 +26,8 @@
                     <li class="breadcrumb-item active">รายงานรายรับ</li>
                 </ol></nav>
             </div>
-            <div class="d-flex gap-2">
+            <div class="d-flex gap-2 flex-wrap">
+                <button class="btn btn-sm btn-primary fw-semibold" onclick="openAdvanceReportTab()"><i class="fa-solid fa-calendar-check me-1"></i>สรุปผู้ชำระล่วงหน้า</button>
                 <button class="btn btn-sm btn-outline-success" onclick="exportCurrentTabExcel()"><i class="fa-solid fa-file-excel me-1"></i>Excel</button>
                 <button class="btn btn-sm btn-outline-danger" onclick="exportCurrentTabPDF()"><i class="fa-solid fa-file-pdf me-1"></i>PDF</button>
             </div>
@@ -39,6 +40,7 @@
             <li class="nav-item"><a class="nav-link fw-semibold" data-bs-toggle="tab" href="#tabMonthly">รายเดือน</a></li>
             <li class="nav-item"><a class="nav-link fw-semibold" data-bs-toggle="tab" href="#tabYearly">รายปี</a></li>
             <li class="nav-item"><a class="nav-link fw-semibold" data-bs-toggle="tab" href="#tabExempt">รายการยกเว้นค่าธรรมเนียม</a></li>
+            <li class="nav-item"><a class="nav-link fw-semibold" id="tabAdvanceLink" data-bs-toggle="tab" href="#tabAdvance"><i class="fa-solid fa-forward-fast text-primary me-1"></i>สรุปผู้ชำระล่วงหน้า</a></li>
         </ul>
 
         <div class="tab-content">
@@ -160,6 +162,67 @@
                     </table>
                 </div></div></div>
             </div>
+            <!-- Advance Payments Summary -->
+            <div class="tab-pane fade" id="tabAdvance">
+                <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
+                    <div>
+                        <h5 class="fw-bold mb-0"><i class="fa-solid fa-calendar-check text-primary me-2"></i>ทะเบียนสรุปรายการผู้ชำระล่วงหน้าในปีงบประมาณ</h5>
+                        <small class="text-muted" id="advanceDateRangeLabel">กรองผู้ที่มาชำระภายในปีงบประมาณที่เลือกและมีการชำระเกินปีงบประมาณ (จ่ายล่วงหน้า)</small>
+                    </div>
+                    <div class="d-flex align-items-center gap-2 flex-wrap">
+                        <label class="form-label mb-0 text-muted text-sm" style="white-space: nowrap;">ปีงบประมาณที่รับชำระ:</label>
+                        <select id="advanceFiscalYear" class="form-select form-select-sm fw-semibold" style="width: 110px;" onchange="renderAdvanceReport()"></select>
+                        <select id="advanceMode" class="form-select form-select-sm" style="width: 215px;" onchange="renderAdvanceReport()">
+                            <option value="over_fy">จ่ายเกินปีงบประมาณ (ข้ามปีงบฯ)</option>
+                            <option value="over_month">จ่ายล่วงหน้าเกินเดือนที่รับชำระ</option>
+                        </select>
+                        <select id="advanceGroupBy" class="form-select form-select-sm" style="width: 175px;" onchange="renderAdvanceReport()">
+                            <option value="customer">สรุปรายบุคคล (ทะเบียน)</option>
+                            <option value="receipt">แยกตามใบเสร็จ</option>
+                        </select>
+                        <select id="advanceMoo" class="form-select form-select-sm" style="width: 115px;" onchange="renderAdvanceReport()">
+                            <option value="">ทุกหมู่บ้าน</option>
+                        </select>
+                        <input type="text" id="advanceSearch" class="form-control form-control-sm" style="width: 170px;" placeholder="ค้นหาชื่อ / บ้าน / ใบเสร็จ" oninput="renderAdvanceReport()">
+                        <button class="btn btn-sm btn-success fw-semibold" onclick="exportAdvanceExcel()" title="ส่งออก Excel ทะเบียนผู้ชำระล่วงหน้า"><i class="fa-solid fa-file-excel me-1"></i>ออกรายงาน Excel</button>
+                        <button class="btn btn-sm btn-danger fw-semibold" onclick="exportAdvancePDF()" title="พิมพ์ / บันทึก PDF ทะเบียนผู้ชำระล่วงหน้า"><i class="fa-solid fa-file-pdf me-1"></i>ออกรายงาน PDF</button>
+                    </div>
+                </div>
+
+                <!-- Target FY Breakdown Banner -->
+                <div id="advanceBreakdownBanner" class="alert alert-info py-2 px-3 mb-3 d-none" style="font-size: 0.85rem;"></div>
+
+                <!-- KPI Cards -->
+                <div class="row g-3 mb-4">
+                    <div class="col-6 col-lg-3"><div class="kpi-card"><div class="d-flex justify-content-between align-items-start"><div><div class="kpi-label mb-1">ผู้ชำระล่วงหน้า (ราย)</div><div class="kpi-value text-primary" id="advCountPayers">-</div></div><div class="kpi-icon bg-primary bg-opacity-10 text-primary"><i class="fa-solid fa-users"></i></div></div></div></div>
+                    <div class="col-6 col-lg-3"><div class="kpi-card"><div class="d-flex justify-content-between align-items-start"><div><div class="kpi-label mb-1">จำนวนใบเสร็จ (ใบ)</div><div class="kpi-value text-info" id="advCountReceipts">-</div></div><div class="kpi-icon bg-info bg-opacity-10 text-info"><i class="fa-solid fa-receipt"></i></div></div></div></div>
+                    <div class="col-6 col-lg-3"><div class="kpi-card"><div class="d-flex justify-content-between align-items-start"><div><div class="kpi-label mb-1">รวมเดือนที่ชำระล่วงหน้า</div><div class="kpi-value text-warning" id="advTotalMonths">-</div></div><div class="kpi-icon bg-warning bg-opacity-10 text-warning"><i class="fa-solid fa-calendar-days"></i></div></div></div></div>
+                    <div class="col-6 col-lg-3"><div class="kpi-card"><div class="d-flex justify-content-between align-items-start"><div><div class="kpi-label mb-1">ยอดเงินรวมชำระล่วงหน้า</div><div class="kpi-value text-success" id="advTotalAmount">-</div></div><div class="kpi-icon bg-success bg-opacity-10 text-success"><i class="fa-solid fa-coins"></i></div></div></div></div>
+                </div>
+
+                <!-- Registry Table -->
+                <div class="card"><div class="card-body p-0"><div class="table-responsive">
+                    <table class="table table-hover mb-0 align-middle">
+                        <thead><tr>
+                            <th class="ps-4 text-center" style="width: 60px;">ลำดับ</th>
+                            <th>บ้านเลขที่ / หมู่</th>
+                            <th>ชื่อ-สกุล ผู้ชำระ</th>
+                            <th>วันที่รับชำระ</th>
+                            <th>เลขที่ใบเสร็จ</th>
+                            <th>เดือนที่ชำระล่วงหน้า</th>
+                            <th class="text-center">จำนวนเดือนล่วงหน้า</th>
+                            <th class="text-end">ยอดชำระล่วงหน้า</th>
+                            <th class="text-end pe-4">ยอดรวมใบเสร็จ</th>
+                        </tr></thead>
+                        <tbody id="advanceTableBody"><tr><td colspan="9" class="text-center py-4 text-muted">กำลังโหลดข้อมูล...</td></tr></tbody>
+                    </table>
+                </div>
+                <div class="d-flex justify-content-between align-items-center p-3 border-top bg-light">
+                    <div class="text-muted" style="font-size: 0.85rem;" id="advancePaginationInfo"></div>
+                    <ul class="pagination pagination-sm mb-0" id="advancePagination"></ul>
+                </div>
+                </div></div>
+            </div>
         </div>
     </div>
 </div>
@@ -168,13 +231,13 @@
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="assets/js/supabase-client.js"></script>
 <script src="assets/js/app.js"></script>
-<script src="assets/js/waste.js"></script>
+<script src="assets/js/waste.js?v=20261218"></script>
 <script src="assets/js/waste-payment.js"></script>
 <script src="assets/js/responsive.js"></script>
 <script src="assets/js/waste-receipt.js"></script>
-<script src="assets/js/waste-reports-pdf.js"></script>
+<script src="assets/js/waste-reports-pdf.js?v=20261218"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-<script src="assets/js/waste-reports-excel.js"></script>
+<script src="assets/js/waste-reports-excel.js?v=20261218"></script>
 <script>
 var monthlyChartInstance = null;
 var yearlyChartInstance = null;
@@ -587,6 +650,185 @@ function renderReports(source) {
         exRows = '<tr><td colspan="6" class="text-center py-4 text-muted">ยังไม่มีรายการยกเว้นค่าธรรมเนียม</td></tr>';
     }
     document.getElementById('exemptTableBody').innerHTML = exRows;
+
+    // 5. Advance Payments Summary Report
+    initAdvanceFilters();
+    renderAdvanceReport();
+}
+
+// ============================================
+// ADVANCE PAYMENT SUMMARY UI & PAGINATION
+// ============================================
+var advanceReportPage = 1;
+var advanceReportItemsPerPage = 25;
+
+function openAdvanceReportTab() {
+    initAdvanceFilters();
+    // If user selected a specific year on All Revenue tab, mirror it automatically
+    var fySelect = document.getElementById('advanceFiscalYear');
+    if (fySelect && currentAllYearFilter && currentAllYearFilter !== 'all') {
+        var hasOpt = Array.from(fySelect.options).some(function(o) { return o.value === currentAllYearFilter; });
+        if (hasOpt) fySelect.value = currentAllYearFilter;
+    }
+    var tabLink = document.getElementById('tabAdvanceLink');
+    if (tabLink && typeof bootstrap !== 'undefined' && bootstrap.Tab) {
+        bootstrap.Tab.getOrCreateInstance(tabLink).show();
+    } else if (tabLink) {
+        tabLink.click();
+    }
+    renderAdvanceReport();
+}
+
+function initAdvanceFilters() {
+    var fySelect = document.getElementById('advanceFiscalYear');
+    var mooSelect = document.getElementById('advanceMoo');
+    var payments = typeof getWastePayments === 'function' ? getWastePayments() : [];
+    var customers = typeof getWasteCustomers === 'function' ? getWasteCustomers() : [];
+
+    if (fySelect && fySelect.options.length === 0) {
+        var fySet = new Set();
+        var currentFY = typeof getCurrentFiscalYear === 'function'
+            ? getCurrentFiscalYear()
+            : String((new Date().getMonth() >= 9 ? new Date().getFullYear() + 544 : new Date().getFullYear() + 543));
+        fySet.add(currentFY);
+
+        payments.forEach(function(p) {
+            if (!p || p.status === 'cancelled' || p.status === 'rejected') return;
+            if (typeof getPaymentDateInfoAdv === 'function') {
+                var info = getPaymentDateInfoAdv(p.date);
+                if (info && info.fy) fySet.add(String(info.fy));
+            }
+        });
+
+        var sortedFYs = Array.from(fySet).sort().reverse();
+        sortedFYs.forEach(function(fy) {
+            var opt = document.createElement('option');
+            opt.value = fy;
+            opt.text = 'ปีงบ ' + fy;
+            fySelect.appendChild(opt);
+        });
+        fySelect.value = currentFY;
+    }
+
+    if (mooSelect && mooSelect.options.length === 1 && customers.length > 0) {
+        var mooSet = new Set();
+        customers.forEach(function(c) {
+            if (c && c.moo !== undefined && c.moo !== null && String(c.moo).trim() !== '') {
+                mooSet.add(String(c.moo).trim());
+            }
+        });
+        Array.from(mooSet).sort(function(a, b) {
+            var na = parseInt(a, 10), nb = parseInt(b, 10);
+            if (!isNaN(na) && !isNaN(nb)) return na - nb;
+            return a.localeCompare(b, 'th');
+        }).forEach(function(m) {
+            var opt = document.createElement('option');
+            opt.value = m;
+            opt.text = 'หมู่ ' + m;
+            mooSelect.appendChild(opt);
+        });
+    }
+}
+
+function setAdvancePage(page) {
+    advanceReportPage = page;
+    renderAdvanceReport('pageChange');
+}
+
+function renderAdvanceReport(source) {
+    if (typeof buildAdvancePaymentReportData !== 'function' || typeof getAdvanceReportCurrentOptions !== 'function') return;
+    if (source !== 'pageChange') {
+        advanceReportPage = 1;
+    }
+
+    var opts = getAdvanceReportCurrentOptions();
+    var report = buildAdvancePaymentReportData(opts);
+    window.currentAdvanceReport = report;
+
+    // Update subtitle date range
+    var rangeEl = document.getElementById('advanceDateRangeLabel');
+    if (rangeEl) {
+        var modeDesc = report.mode === 'over_month'
+            ? 'เฉพาะรายการที่ชำระล่วงหน้าเกินเดือนที่รับชำระ'
+            : 'เฉพาะรายการที่ชำระเกินปีงบประมาณ ' + report.fiscalYear + ' (ข้ามปีงบประมาณถัดไป)';
+        rangeEl.textContent = 'ช่วงรับชำระปีงบประมาณ ' + report.fiscalYear + ' (' + report.startDateThai + ' – ' + report.endDateThai + ') • ' + modeDesc;
+    }
+
+    // Update breakdown banner
+    var bannerEl = document.getElementById('advanceBreakdownBanner');
+    if (bannerEl) {
+        var fyKeys = Object.keys(report.byTargetFY).sort();
+        if (fyKeys.length > 0) {
+            var badges = fyKeys.map(function(fy) {
+                var b = report.byTargetFY[fy];
+                return '<span class="badge bg-white text-dark border me-2 mb-1 px-2 py-1">' +
+                    '<strong class="text-primary">ปีงบ ' + fy + ':</strong> ' +
+                    formatMoney(b.payers) + ' ราย &bull; ' +
+                    formatMoney(b.months) + ' เดือน &bull; ' +
+                    '<strong class="text-success">฿' + formatMoney(b.amount) + '</strong>' +
+                    '</span>';
+            }).join('');
+            bannerEl.innerHTML = '<div class="d-flex align-items-center flex-wrap gap-1"><strong class="me-2"><i class="fa-solid fa-layer-group me-1"></i>สรุปแยกตามปีงบประมาณที่ชำระล่วงหน้า:</strong>' + badges + '</div>';
+            bannerEl.classList.remove('d-none');
+        } else {
+            bannerEl.classList.add('d-none');
+            bannerEl.innerHTML = '';
+        }
+    }
+
+    // Update KPI cards
+    document.getElementById('advCountPayers').textContent = formatMoney(report.uniquePayerCount);
+    document.getElementById('advCountReceipts').textContent = formatMoney(report.receiptCount);
+    document.getElementById('advTotalMonths').textContent = formatMoney(report.totalAdvanceMonths) + ' เดือน';
+    document.getElementById('advTotalAmount').textContent = '฿' + formatMoney(report.totalAdvanceAmount);
+
+    // Render paginated table
+    var totalItems = report.rows.length;
+    var totalPages = Math.ceil(totalItems / advanceReportItemsPerPage);
+    if (totalPages > 0 && advanceReportPage > totalPages) advanceReportPage = totalPages;
+    var startIdx = (advanceReportPage - 1) * advanceReportItemsPerPage;
+    var pageRows = report.rows.slice(startIdx, startIdx + advanceReportItemsPerPage);
+
+    var tbody = document.getElementById('advanceTableBody');
+    if (pageRows.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="9" class="text-center py-5 text-muted"><i class="fa-regular fa-folder-open fa-2x mb-2 d-block opacity-50"></i>ไม่พบรายการผู้ชำระล่วงหน้าในปีงบประมาณ ' + report.fiscalYear + ' ตามเงื่อนไขที่เลือก</td></tr>';
+    } else {
+        tbody.innerHTML = pageRows.map(function(r, i) {
+            var rowNum = startIdx + i + 1;
+            var houseDisp = r.moo && r.moo !== '-' ? (r.houseNo + ' <span class="text-muted">ม.' + r.moo + '</span>') : r.houseNo;
+            return '<tr>' +
+                '<td class="ps-4 text-center text-muted text-xs">' + rowNum + '</td>' +
+                '<td class="fw-semibold text-xs">' + houseDisp + '</td>' +
+                '<td class="fw-medium">' + r.customerName + '</td>' +
+                '<td class="text-xs text-muted">' + r.dateThaiText + '</td>' +
+                '<td class="text-xs fw-semibold">' + r.receiptNoText + '</td>' +
+                '<td class="text-xs" style="line-height: 1.6;">' + r.advanceMonthsHtml + '</td>' +
+                '<td class="text-center"><span class="badge bg-primary bg-opacity-10 text-primary fw-semibold px-2 py-1">' + r.advanceMonthCount + ' เดือน</span></td>' +
+                '<td class="text-end fw-bold text-success">฿' + formatMoneyDecimal(r.advanceAmount) + '</td>' +
+                '<td class="text-end pe-4 text-muted text-xs">฿' + formatMoneyDecimal(r.totalReceiptAmount) + '</td>' +
+                '</tr>';
+        }).join('');
+    }
+
+    var pInfo = document.getElementById('advancePaginationInfo');
+    var pUl = document.getElementById('advancePagination');
+    if (pInfo && pUl) {
+        if (totalItems > 0) {
+            pInfo.innerHTML = 'แสดง ' + (startIdx + 1) + ' ถึง ' + Math.min(startIdx + advanceReportItemsPerPage, totalItems) + ' จากทั้งหมด ' + formatMoney(totalItems) + ' รายการ';
+            var pHTML = '<li class="page-item ' + (advanceReportPage === 1 ? 'disabled' : '') + '"><a class="page-link" href="javascript:void(0)" onclick="setAdvancePage(' + (advanceReportPage - 1) + ')">ก่อนหน้า</a></li>';
+            var startP = Math.max(1, advanceReportPage - 2);
+            var endP = Math.min(totalPages, startP + 4);
+            if (endP - startP < 4) startP = Math.max(1, endP - 4);
+            for (var p = startP; p <= endP; p++) {
+                pHTML += '<li class="page-item ' + (advanceReportPage === p ? 'active' : '') + '"><a class="page-link" href="javascript:void(0)" onclick="setAdvancePage(' + p + ')">' + p + '</a></li>';
+            }
+            pHTML += '<li class="page-item ' + (advanceReportPage === totalPages ? 'disabled' : '') + '"><a class="page-link" href="javascript:void(0)" onclick="setAdvancePage(' + (advanceReportPage + 1) + ')">ถัดไป</a></li>';
+            pUl.innerHTML = pHTML;
+        } else {
+            pInfo.innerHTML = '';
+            pUl.innerHTML = '';
+        }
+    }
 }
 
 // ============================================
@@ -618,7 +860,7 @@ async function promptCancelPayment(paymentId) {
             Swal.fire('สำเร็จ', 'ยกเลิกใบเสร็จเรียบร้อยแล้ว สถานะถูกปรับเป็นค้างชำระ', 'success');
         } catch (e) {
             console.error(e);
-            Swal.fire('เกิดข้อผิดพลาด', 'ไม่สามารถยกเลิกได้ กรุณาลองใหม่', 'error');
+            Swal.fire('เกิดข้อผิดพลาด', `ไม่สามารถยกเลิกได้: ${e.message || e}\nกรุณาลองใหม่`, 'error');
         }
     } else if (reason === '') {
         Swal.fire('เกิดข้อผิดพลาด', 'กรุณาระบุหมายเหตุ', 'warning');
@@ -680,7 +922,7 @@ async function promptCancelExemption(exemptionId) {
             Swal.fire('สำเร็จ', 'ยกเลิกการยกเว้นเรียบร้อยแล้ว สถานะกลับสู่ปกติ', 'success');
         } catch (e) {
             console.error(e);
-            Swal.fire('เกิดข้อผิดพลาด', 'ไม่สามารถยกเลิกได้ กรุณาลองใหม่', 'error');
+            Swal.fire('เกิดข้อผิดพลาด', `ไม่สามารถยกเลิกได้: ${e.message || e}\nกรุณาลองใหม่`, 'error');
         }
     }
 }
